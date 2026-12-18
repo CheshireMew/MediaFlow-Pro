@@ -11,7 +11,6 @@ from mediaflow.desktop.editor_planning import (
 from mediaflow.desktop.presentation_export import (
     encoder_label,
     export_format_options,
-    no_subtitle_burn_label,
 )
 from mediaflow.desktop.presentation_messages import system_name
 from mediaflow.domain.enums import (
@@ -19,6 +18,7 @@ from mediaflow.domain.enums import (
     TrackKind,
     WorkflowStage,
 )
+from mediaflow.domain.exports import SubtitleStyle
 from mediaflow.domain.storage_names import export_quality_directory
 from mediaflow.domain.task_commands import (
     ExportFcpxmlCommand,
@@ -64,26 +64,46 @@ class ExportController(ControllerFacet[ExportControllerScope]):
 
     @Property(list, notify=projectStateChanged)
     def subtitleTrackOptions(self) -> list[dict]:
-        values = [{"label": no_subtitle_burn_label(), "value": ""}]
         if not self._session.state.binding.timeline:
-            return values
-        values.extend(
-            {"label": system_name(track.name), "value": track.id}
-            for track in self._session.state.binding.require_timeline().state.tracks
-            if track.kind == TrackKind.SUBTITLE and track.enabled
-        )
-        return values
+            return []
+        state = self._session.state.binding.require_timeline().state
+        effective = {track.id for track in state.effective_tracks(TrackKind.SUBTITLE)}
+        return [{"label": system_name(track.name), "value": track.id,
+                 "available": track.id in effective,
+                 "style": (track.subtitle_style or SubtitleStyle()).model_dump(mode="json")}
+                for track in state.tracks if track.kind == TrackKind.SUBTITLE]
 
     @Property(dict, notify=projectStateChanged)
     def exportPresetData(self) -> dict:
-        if not self._session.state.binding.current or not self._session.state.binding.active_sequence_id:
+        if not self._session.state.binding.timeline:
             return {}
-        preset = (
-            self._session.state.binding.require_current()
-            .get_sequence(self._session.state.binding.active_sequence_id)
-            .export_preset
-        )
-        return preset.model_dump(mode="json") if preset else {}
+        state = self._session.state.binding.require_timeline().state
+        preset = self._session.state.binding.require_current().get_sequence(state.sequence.id).export_preset
+        if preset is not None:
+            return preset.model_dump(mode="json")
+        return {"subtitle_burn_in": [{"track_id": track.id, "style": None}
+                for track in state.effective_tracks(TrackKind.SUBTITLE)]}
+
+    @Slot(str, "QVariantMap")
+    @report_ui_errors
+    def rememberExportSettings(self, format_name: str, options: dict) -> None:
+        current = self._session.state.binding.current
+        timeline = self._session.state.binding.timeline
+        if current is None or current.read_only or timeline is None or timeline.state.sequence.cut_comparison:
+            return
+        try:
+            preset = export_preset_for_options(self._session, format_name, options)
+        except (ValueError, TypeError):
+            # A partially typed numeric field is still an editing draft.
+            return
+        sequence_id = self._session.state.binding.active_sequence_id
+        previous = current.get_sequence(sequence_id).export_preset
+        if previous is not None:
+            preset = preset.model_copy(update={"id": previous.id})
+        if previous == preset:
+            return
+        current.save_sequence_export_preset(sequence_id, preset)
+        self._session.updates.commit(project=True)
 
     @Property(str, notify=projectStateChanged)
     def defaultExportDirectory(self) -> str:
@@ -204,11 +224,6 @@ class ExportController(ControllerFacet[ExportControllerScope]):
     ) -> None:
         output = self._session._local_path(path_url)
         preset = export_preset_for_options(self._session, format_name, options)
-        if preset.burn_subtitle_track_id and preset.subtitle_style is not None:
-            self._session.state.binding.require_timeline().set_subtitle_track_style(
-                preset.burn_subtitle_track_id,
-                preset.subtitle_style,
-            )
         self._session.state.binding.require_current().save_sequence_export_preset(
             self._session.state.binding.active_sequence_id, preset
         )

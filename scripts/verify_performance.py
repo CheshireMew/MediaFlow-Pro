@@ -207,7 +207,8 @@ def verify(
             raise RuntimeError(
                 f"Only {controllers.timeline_view.clipsModel.rowCount()} clips reached the QML model"
             )
-        if controllers.subtitle_view.subtitleTextAtFrame(SUBTITLE_COUNT - 1) != f"字幕 {SUBTITLE_COUNT}":
+        subtitle_specs = controllers.subtitle_view.subtitleRenderSpecsAtFrame(SUBTITLE_COUNT - 1)
+        if not subtitle_specs or subtitle_specs[0]["texts"] != [f"字幕 {SUBTITLE_COUNT}"]:
             raise RuntimeError("The final subtitle did not reach the preview consumer")
         window = wrapInstance(getCppPointer(engine.rootObjects()[0])[0], QQuickWindow)
         interactive_clip_count = len(visual_clip_delegates(window))

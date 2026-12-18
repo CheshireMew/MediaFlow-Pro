@@ -87,6 +87,7 @@ class EditorApplicationPresentationCommands:
         *,
         use_proxies: bool,
         prefer_sdr_preview_proxy: bool,
+        subtitle_specs: dict[int, list[dict]] | None = None,
     ) -> tuple[Path, list[dict[str, object]]]:
         graph = self.write_preview_snapshot(
             project_dir,
@@ -101,5 +102,6 @@ class EditorApplicationPresentationCommands:
             frames,
             expected_width=state.sequence.profile.width,
             expected_height=state.sequence.profile.height,
+            subtitle_specs=subtitle_specs,
         )
         return graph, rendered

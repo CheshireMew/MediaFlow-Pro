@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mediaflow.infrastructure.subprocess_runner import (
+    background_creation_flags,
+    background_thread_count,
     run_cancellable,
     run_cancellable_streaming,
 )
@@ -189,6 +191,7 @@ class _FfmpegProgressParser:
             raise ValueError("FFmpeg progress requires a positive media duration")
         self.total_seconds = float(total_seconds)
         self.on_position = on_position
+        self.position = 0.0
 
     def __call__(self, line: str) -> None:
         key, separator, value = line.partition("=")
@@ -212,7 +215,8 @@ class _FfmpegProgressParser:
         elif key == "progress" and value == "end":
             seconds = self.total_seconds
         if seconds is not None:
-            self.on_position(max(0.0, min(self.total_seconds, seconds)))
+            self.position = max(self.position, max(0.0, min(self.total_seconds, seconds)))
+            self.on_position(self.position)
 
 
 class FfmpegRunner:
@@ -220,7 +224,7 @@ class FfmpegRunner:
 
     def __init__(self, executable: str | Path) -> None:
         self.executable = Path(executable)
-        self._creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._creationflags = background_creation_flags()
 
     def command(
         self,
@@ -231,7 +235,27 @@ class FfmpegRunner:
         prefix = [str(self.executable), "-hide_banner"]
         if progress_protocol:
             prefix.extend(["-nostats", "-progress", "pipe:2"])
-        return [*prefix, *map(str, arguments)]
+        values = list(map(str, arguments))
+        for option in ("-filter_threads", "-filter_complex_threads"):
+            if option not in values:
+                prefix.extend([option, "1"])
+        bounded: list[str] = []
+        first = 0
+        # FFmpeg thread options belong to each input/output file, not to the
+        # entire process. Preserve explicit caller budgets such as filmstrip's
+        # single thread; bound every remaining decoder and the output encoder.
+        for index, option in enumerate(values):
+            if option != "-i" or index + 1 >= len(values):
+                continue
+            group = values[first:index]
+            if not any(value.startswith("-threads") for value in group):
+                bounded.extend(["-threads", str(min(2, background_thread_count()))])
+            bounded.extend([*group, "-i", values[index + 1]])
+            first = index + 2
+        output = values[first:]
+        if not any(value.startswith("-threads") for value in output):
+            bounded.extend(["-threads", str(background_thread_count())])
+        return [*prefix, *bounded, *output]
 
     def run(
         self,
@@ -269,10 +293,11 @@ class FfmpegRunner:
         check_cancelled: Callable[[], None] | None = None,
         cwd: str | Path | None = None,
         timeout: float | None = None,
+        progress_timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         parser = (
-            _FfmpegProgressParser(total_seconds, on_position)
-            if total_seconds is not None and total_seconds > 0 and on_position is not None
+            _FfmpegProgressParser(total_seconds, on_position or (lambda _position: None))
+            if total_seconds is not None and total_seconds > 0
             else None
         )
 
@@ -291,6 +316,8 @@ class FfmpegRunner:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            progress_timeout=progress_timeout,
+            progress_position=(lambda: parser.position) if parser is not None else None,
             creationflags=self._creationflags,
         )
 

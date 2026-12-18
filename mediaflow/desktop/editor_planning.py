@@ -8,7 +8,7 @@ from mediaflow.domain.asr import TranscriptionPlan
 from mediaflow.domain.enums import ExportFormat, TrackKind
 from mediaflow.domain.exports import (
     ExportPreset,
-    SubtitleStyle,
+    SubtitleBurnIn,
     VideoEncoderPolicy,
     WatermarkOverlay,
 )
@@ -95,7 +95,8 @@ def export_preset_for_options(
         "preset": "preset",
         "gopFrames": "gop_frames",
         "audioBitrate": "audio_bitrate",
-        "burnSubtitleTrackId": "burn_subtitle_track_id",
+        "videoProcessing": "video_processing",
+        "qualityCheckProfile": "quality_check_profile",
     }
     for source_name, target_name in field_map.items():
         value = options.get(source_name)
@@ -105,8 +106,8 @@ def export_preset_for_options(
         updates["encoder_policy"] = VideoEncoderPolicy.model_validate(options["encoderPolicy"])
     if isinstance(options.get("advanced"), dict):
         updates["advanced"] = options["advanced"]
-    if isinstance(options.get("subtitleStyle"), dict):
-        updates["subtitle_style"] = SubtitleStyle.model_validate(options["subtitleStyle"])
+    if isinstance(options.get("subtitleBurnIn"), list):
+        updates["subtitle_burn_in"] = [SubtitleBurnIn.model_validate(item) for item in options["subtitleBurnIn"]]
     if isinstance(options.get("watermark"), dict):
         updates["watermark"] = WatermarkOverlay.model_validate(options["watermark"])
     return ExportPreset.model_validate({**preset.model_dump(mode="python"), **updates})

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from pydantic import TypeAdapter
 
 from mediaflow.domain.audio import AudioBus, AudioEffect
+from mediaflow.domain.edit_comparison import SequenceCutComparison
 from mediaflow.domain.enums import (
     ColorMode,
     SequenceKind,
@@ -316,8 +317,8 @@ class SequenceCatalogRepository(ProjectRepositoryComponent):
                 id, project_id, name, kind, position, width, height,
                 fps_numerator, fps_denominator, color_mode, bit_depth,
                 audio_sample_rate, audio_channels, profile_confirmed,
-                in_frame, out_frame, archived, timeline_revision, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                in_frame, out_frame, archived, timeline_revision, created_at, cut_comparison_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 sequence.id,
                 sequence.project_id,
@@ -338,6 +339,7 @@ class SequenceCatalogRepository(ProjectRepositoryComponent):
                 int(sequence.archived),
                 sequence.timeline_revision,
                 sequence.created_at,
+                _model_json(sequence.cut_comparison) if sequence.cut_comparison else None,
             ),
         )
 
@@ -352,7 +354,7 @@ class SequenceCatalogRepository(ProjectRepositoryComponent):
                 name=?, kind=?, position=?, width=?, height=?, fps_numerator=?,
                 fps_denominator=?, color_mode=?, bit_depth=?, audio_sample_rate=?,
                 audio_channels=?, profile_confirmed=?, in_frame=?, out_frame=?,
-                archived=?, timeline_revision=timeline_revision+1
+                archived=?, cut_comparison_json=?, timeline_revision=timeline_revision+1
                WHERE id=? AND timeline_revision=?""",
             (
                 sequence.name,
@@ -370,6 +372,7 @@ class SequenceCatalogRepository(ProjectRepositoryComponent):
                 sequence.in_out.in_frame if sequence.in_out else None,
                 sequence.in_out.out_frame if sequence.in_out else None,
                 int(sequence.archived),
+                _model_json(sequence.cut_comparison) if sequence.cut_comparison else None,
                 sequence.id,
                 sequence.timeline_revision,
             ),
@@ -408,6 +411,10 @@ class SequenceCatalogRepository(ProjectRepositoryComponent):
                 else None
             ),
             archived=bool(row["archived"]),
+            cut_comparison=(
+                SequenceCutComparison.model_validate_json(row["cut_comparison_json"])
+                if row["cut_comparison_json"] else None
+            ),
             timeline_revision=int(row["timeline_revision"]),
             profile_confirmed=bool(row["profile_confirmed"]),
             profile=ProjectProfile(

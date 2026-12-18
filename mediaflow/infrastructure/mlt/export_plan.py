@@ -13,6 +13,7 @@ from mediaflow.infrastructure.runtime_paths import RuntimePaths
 from .export_encoder import MltExportEncoder
 from .export_sidecars import MltSubtitleSidecars
 from .export_types import MltExportPlan, MltExportRequest, RuntimeExportPreset
+from .gpu_processing import MltGpuProcessing
 
 
 class MltExportPlanner:
@@ -25,6 +26,7 @@ class MltExportPlanner:
         self.paths = paths
         self.encoder = encoder
         self.sidecars = sidecars
+        self.processing = MltGpuProcessing(paths, sidecars.compiler.repository)
 
     def plans_for_requests(
         self,

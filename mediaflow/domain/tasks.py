@@ -141,6 +141,9 @@ class ExportFileTaskOutcome(DomainModel):
     subtitle_files: list[ArtifactReference] = Field(default_factory=list)
     requested_video_codec: str | None = None
     actual_video_codec: str | None = None
+    processing_backend: str = "cpu"
+    processing_fallback_reason: str | None = None
+    subtitle_renderer: str | None = None
     hardware_fallback_reason: str | None = None
     archived_failed_outputs: list[ArtifactReference] = Field(default_factory=list)
 

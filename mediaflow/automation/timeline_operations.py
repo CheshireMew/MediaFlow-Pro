@@ -9,10 +9,11 @@ from mediaflow.domain.enums import (
     TransitionKind,
     VisualEffectKind,
 )
-from mediaflow.domain.exports import ExportPreset, SubtitleStyle
+from mediaflow.domain.exports import ExportPreset, SubtitleBurnIn, SubtitleStyle
 from mediaflow.domain.keyframes import KeyframeCurve
 from mediaflow.domain.masks import MaskGeometry
 from mediaflow.domain.multicam import MulticamAngleSyncSpec
+from mediaflow.domain.subtitles import resolve_subtitle_burn_in
 from mediaflow.domain.task_commands import (
     BuildSequenceCommand,
     ExportFcpxmlCommand,
@@ -614,29 +615,50 @@ def render_preview(context: OperationContext) -> dict:
 
 
 def render_preview_frames(context: OperationContext) -> dict:
+    frames = [int(frame) for frame in context.required("frames")]
     with context.project.write_gate:
         state = context.project.timeline(context.sequence_id()).state.model_copy(deep=True)
         content_revision = context.project.content_revision()
-    frames = [int(frame) for frame in context.required("frames")]
-    if state.duration_frames <= 0:
-        raise ValueError("Cannot render proof frames from an empty timeline")
-    outside = [frame for frame in frames if frame >= state.duration_frames]
-    if outside:
-        raise ValueError(
-            "Proof frames must be inside the timeline duration; invalid frames: "
-            + ", ".join(str(frame) for frame in outside)
-        )
+        if state.duration_frames <= 0:
+            raise ValueError("Cannot render proof frames from an empty timeline")
+        outside = [frame for frame in frames if frame >= state.duration_frames]
+        if outside:
+            raise ValueError(
+                "Proof frames must be inside the timeline duration; invalid frames: "
+                + ", ".join(str(frame) for frame in outside)
+            )
+        requested = context.arguments.get("subtitle_burn_in")
+        selections = ([SubtitleBurnIn(track_id=track.id)
+                       for track in state.effective_tracks(TrackKind.SUBTITLE)] if requested is None
+                      else [SubtitleBurnIn.model_validate(item) for item in requested])
+        selections = resolve_subtitle_burn_in(state, selections)
+        segments = {segment.id: segment
+                    for document in context.project.list_subtitle_documents()
+                    for segment in context.project.list_subtitle_segments(document.id)} if selections else {}
+        subtitle_specs: dict[int, list[dict]] = {frame: [] for frame in frames}
+        for selection in selections:
+            assert selection.style is not None
+            placements = context.project.list_subtitle_placements(selection.track_id)
+            for frame in frames:
+                texts = [placement.text_override if placement.text_override is not None
+                         else segments[placement.segment_id].text for placement in placements
+                         if placement.start_frame <= frame < placement.end_frame]
+                if texts:
+                    subtitle_specs[frame].append({"track_id": selection.track_id,
+                        "texts": texts, "style": selection.style.model_dump(mode="json")})
     graph, rendered = context.application.render_preview_frames(
         context.project.project_dir,
         state,
         frames,
         use_proxies=bool(context.arguments.get("use_proxies", True)),
         prefer_sdr_preview_proxy=True,
+        subtitle_specs=subtitle_specs,
     )
     return {
         "content_revision": content_revision,
         "preview_graph": str(graph),
         "frames": rendered,
+        "subtitle_track_ids": [selection.track_id for selection in selections],
     }
 
 

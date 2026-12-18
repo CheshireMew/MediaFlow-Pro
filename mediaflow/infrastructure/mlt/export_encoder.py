@@ -9,9 +9,13 @@ from mediaflow.domain.timeline import TimelineState
 from mediaflow.infrastructure.encoder_catalog import codec_backend
 from mediaflow.infrastructure.encoder_policy import VideoEncoderPolicyResolver
 from mediaflow.infrastructure.file_fingerprint import fingerprint_file
+from mediaflow.infrastructure.libass_api import LibassApi, libass_library_path
 from mediaflow.infrastructure.runtime_paths import RuntimePaths
+from mediaflow.infrastructure.subprocess_runner import background_thread_count
+from mediaflow.infrastructure.subtitle_bitmap_cache import SUBTITLE_BITMAP_VERSION, subtitle_font_identity
 
 from .export_types import RuntimeExportPreset
+from .graph import MltGraph
 
 
 class MltExportEncoder:
@@ -48,6 +52,13 @@ class MltExportEncoder:
             }
 
         return {
+            "composition_version": MltGraph.COMPILATION_VERSION,
+            "subtitle_bitmap_version": SUBTITLE_BITMAP_VERSION,
+            "subtitles": ({"library": binary(libass_library_path(self.paths)),
+                           "version": LibassApi.for_paths(self.paths).version,
+                           "fonts": subtitle_font_identity()}
+                          if preset.subtitle_burn_in else None),
+            "video_processing": preset.video_processing,
             "target": self.paths.target.key,
             "video_codec": runtime_preset.video_codec,
             "melt": binary(self.paths.melt),
@@ -61,7 +72,7 @@ class MltExportEncoder:
         preset: RuntimeExportPreset,
     ) -> list[str]:
         profile = state.sequence.profile
-        values = [f"f={preset.container}"]
+        values = [f"f={preset.container}", f"threads={background_thread_count()}"]
         codec = preset.video_codec or ""
         encoder_backend = codec_backend(codec)
         hardware_codec = encoder_backend not in {None, "software"}
@@ -79,7 +90,8 @@ class MltExportEncoder:
                 ]
             )
         elif preset.format == ExportFormat.AUDIO:
-            values.append("vn=1")
+            # vn disables the encoded stream; video_off also skips video processing.
+            values.extend(["vn=1", "video_off=1"])
         if preset.format in {ExportFormat.H264, ExportFormat.HEVC, ExportFormat.AV1}:
             if hardware_codec:
                 if encoder_backend == "nvenc":
@@ -101,7 +113,7 @@ class MltExportEncoder:
         if preset.audio_codec:
             values.extend([f"acodec={preset.audio_codec}", f"ab={preset.audio_bitrate}"])
         else:
-            values.append("an=1")
+            values.extend(["an=1", "audio_off=1"])
         values.append(f"g={preset.gop_frames}")
         if preset.advanced.get("profile") is not None and preset.format != ExportFormat.PRORES:
             values.append(f"profile={preset.advanced['profile']}")

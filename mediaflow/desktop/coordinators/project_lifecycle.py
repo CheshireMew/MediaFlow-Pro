@@ -501,8 +501,9 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         self.cancel_filmstrip(closing_project)
         self.cancel_preview(closing_project)
         self._context.state.presentation.hdr_preview_active = False
-        self._context.state.presentation.preview_subtitles = []
         self._context.state.presentation.preview_subtitles_by_track = {}
+        self._context.state.presentation.preview_subtitle_styles = {}
+        self._context.state.presentation.preview_subtitle_intervals = {}
         self._context.state.assets.waveform_cache.clear()
         self._context.state.assets.waveform_pending.clear()
         self._context.state.assets.thumbnail_paths.clear()

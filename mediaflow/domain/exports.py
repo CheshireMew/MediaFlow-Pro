@@ -37,8 +37,8 @@ _INTEGER_ADVANCED_FIELDS = frozenset(
 
 
 class SubtitleStyle(DomainModel):
-    font_family: str = "LXGW WenKai"
-    font_size: int = Field(default=24, ge=8, le=240)
+    font_family: str = "Microsoft YaHei"
+    font_size: int = Field(default=28, ge=8, le=240)
     font_color: str = "#FFFFFF"
     bold: bool = True
     italic: bool = False
@@ -50,9 +50,9 @@ class SubtitleStyle(DomainModel):
     background_opacity: float = Field(default=0.0, ge=0.0, le=1.0)
     background_padding: int = Field(default=5, ge=0, le=100)
     position_x: float = Field(default=0.5, ge=0.0, le=1.0)
-    position_y: float = Field(default=0.88, ge=0.0, le=1.0)
+    position_y: float = Field(default=0.82, ge=0.0, le=1.0)
     alignment: Literal["left", "center", "right"] = "center"
-    multiline_alignment: Literal["top", "center", "bottom"] = "center"
+    multiline_alignment: Literal["top", "center", "bottom"] = "bottom"
 
     @field_validator("font_family")
     @classmethod
@@ -100,7 +100,20 @@ class VideoEncoderPolicy(DomainModel):
         return self
 
 
+class SubtitleBurnIn(DomainModel):
+    track_id: str = Field(min_length=1)
+    style: SubtitleStyle | None = None
+
+    @field_validator("track_id")
+    @classmethod
+    def non_empty_track(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Subtitle track id cannot be blank")
+        return value.strip()
+
+
 class ExportPreset(DomainModel):
+    version: Literal[2] = 2
     id: str = Field(default_factory=new_id)
     name: str
     format: ExportFormat
@@ -110,16 +123,17 @@ class ExportPreset(DomainModel):
     pixel_format: str | None
     quality_mode: Literal["crf"] = "crf"
     quality_value: float = Field(
-        default=18.0,
+        default=20.0,
         ge=0.0,
         le=63.0,
         allow_inf_nan=False,
     )
     preset: str = "medium"
+    video_processing: Literal["auto", "gpu", "cpu"] = "auto"
+    quality_check_profile: Literal["standard", "screen_recording"] = "standard"
     gop_frames: int = Field(default=60, ge=1)
     audio_bitrate: int = Field(default=192_000, gt=0)
-    burn_subtitle_track_id: str | None = None
-    subtitle_style: SubtitleStyle | None = None
+    subtitle_burn_in: list[SubtitleBurnIn] = Field(default_factory=list)
     watermark: WatermarkOverlay = Field(default_factory=WatermarkOverlay)
     advanced: dict[str, Any] = Field(default_factory=dict)
 
@@ -154,7 +168,6 @@ class ExportPreset(DomainModel):
     @field_validator(
         "audio_codec",
         "pixel_format",
-        "burn_subtitle_track_id",
     )
     @classmethod
     def optional_export_text(
@@ -177,6 +190,11 @@ class ExportPreset(DomainModel):
 
     @model_validator(mode="after")
     def coherent_media_format(self) -> ExportPreset:
+        ids = [item.track_id for item in self.subtitle_burn_in]
+        if len(ids) != len(set(ids)):
+            raise ValueError("A subtitle track can only be burned once")
+        if self.format == ExportFormat.AUDIO and self.subtitle_burn_in:
+            raise ValueError("Audio-only export cannot burn subtitles")
         if self.format == ExportFormat.AUDIO:
             if self.encoder_policy is not None:
                 raise ValueError("Audio-only export cannot use a video encoder policy")

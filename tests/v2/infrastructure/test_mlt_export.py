@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QUrl
+from PySide6.QtGui import QImage
 
 from mediaflow.application.asset_service import AssetService
 from mediaflow.application.highlight_service import HighlightService
@@ -25,7 +26,7 @@ from mediaflow.domain.enums import (
     TransitionKind,
     VisualEffectKind,
 )
-from mediaflow.domain.exports import ExportPreset, SubtitleStyle, WatermarkOverlay
+from mediaflow.domain.exports import ExportPreset, SubtitleBurnIn, SubtitleStyle, WatermarkOverlay
 from mediaflow.domain.keyframes import KeyframeCurve
 from mediaflow.domain.masks import MaskGeometry, MaskPoint
 from mediaflow.domain.project import ProjectProfile, SequenceInOut
@@ -1463,6 +1464,21 @@ def test_export_task_persists_real_quality_report_history_and_proof_frames(
             source_in=0,
             duration=asset.metadata.duration_frames,
         )
+        subtitle_track = editor.add_track(TrackKind.SUBTITLE)
+        inherited_style = SubtitleStyle(
+            font_family="Microsoft YaHei", font_size=21,
+            font_color="#00FF00", position_y=0.96,
+        )
+        editor.set_subtitle_track_style(subtitle_track.id, inherited_style)
+        document = SubtitleDocument(
+            project_id=repository.projects.get_project().id,
+            asset_id=asset.id, language="zh",
+        )
+        repository.subtitles.create_subtitle_document(document, [SubtitleSegment(
+            document_id=document.id, start_frame=0,
+            end_frame=asset.metadata.duration_frames, text="工程字幕样式",
+        )])
+        repository.subtitles.place_subtitle_document(document.id, subtitle_track.id)
         output = repository.project_dir / DEFAULT_HIGHLIGHT_EXPORT_RELATIVE_DIRECTORY / "qa-export.mp4"
         published_temporary_paths: list[Path] = []
         published_proof_temporaries: list[Path] = []
@@ -1490,14 +1506,8 @@ def test_export_task_persists_real_quality_report_history_and_proof_frames(
             return original_replace(source_path, destination)
 
         monkeypatch.setattr(Path, "replace", observe_output_publish)
-        preset = ExportPreset(
-            name="QA export",
-            format=ExportFormat.H264,
-            container="mp4",
-            encoder_policy={"mode": "software"},
-            audio_codec="aac",
-            pixel_format="yuv420p",
-        )
+        preset = ExportPreset(name="QA export", format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec="aac", pixel_format="yuv420p", subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=None)])
+        assert preset.subtitle_burn_in[0].style is None
         task = project.start_task(
             ExportSequenceCommand(
                 sequence_id=sequence_id,
@@ -1523,6 +1533,7 @@ def test_export_task_persists_real_quality_report_history_and_proof_frames(
         record = history[0]
         assert record.task_id == task.id
         assert record.output_path == str(output.resolve())
+        assert record.preset["subtitle_burn_in"][0]["style"] == inherited_style.model_dump(mode="json")
         assert record.quality.sha256 and record.quality.passed is True
         checks = {check.key: check for check in record.quality.checks}
         assert {
@@ -1538,6 +1549,7 @@ def test_export_task_persists_real_quality_report_history_and_proof_frames(
         assert "encoder_recovery" not in checks
         assert checks["streams"].status == "passed"
         assert checks["duration"].status == "passed"
+        assert checks["safe_area"].status == "warning"
         assert len(record.quality.proof_frames) == 3
         assert len(published_proof_temporaries) == 3
         assert not any(path.exists() for path in published_proof_temporaries)
@@ -1775,6 +1787,7 @@ def test_selected_highlight_candidates_batch_export_to_separate_real_videos(
         project_id=repository.projects.get_project().id,
         asset_id=asset.id,
         language="en",
+        sequence_id=repository.projects.get_project().main_sequence_id,
     )
     repository.subtitles.create_subtitle_document(
         source_document,
@@ -1787,6 +1800,12 @@ def test_selected_highlight_candidates_batch_export_to_separate_real_videos(
             )
         ],
     )
+    source_editor = TimelineEditor(repository, repository.projects.get_project().main_sequence_id)
+    source_video = source_editor.add_track(TrackKind.VIDEO)
+    source_editor.add_clip(track_id=source_video.id, asset_id=asset.id,
+        timeline_start=0, source_in=0, duration=25)
+    source_subtitles = source_editor.add_track(TrackKind.SUBTITLE)
+    repository.subtitles.place_subtitle_document(source_document.id, source_subtitles.id)
     highlights = HighlightService(repository)
     first = highlights.add_manual_candidate(
         asset.id,
@@ -1805,20 +1824,11 @@ def test_selected_highlight_candidates_batch_export_to_separate_real_videos(
     project = EditorProject(repository, settings=ServiceSettings(), paths=paths)
     try:
         output_dir = tmp_path / "batch-exports"
-        configured_preset = ExportPreset(
-            name="Configured batch preset",
-            format=ExportFormat.H264,
-            container="mp4",
-            encoder_policy={"mode": "software"},
-            audio_codec="aac",
-            pixel_format="yuv420p",
-            burn_subtitle_track_id="configured-source-track",
-            subtitle_style=SubtitleStyle(
+        configured_preset = ExportPreset(name="Configured batch preset", format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec="aac", pixel_format="yuv420p", subtitle_burn_in=[SubtitleBurnIn(track_id=source_subtitles.id, style=SubtitleStyle(
                 font_family="Arial",
                 font_color="#00FF00",
                 shadow_size=6,
-            ),
-        )
+            ))])
         task = project.start_task(
             ExportHighlightsCommand(
                 sequence_id=repository.projects.get_project().main_sequence_id,
@@ -1871,9 +1881,15 @@ def test_selected_highlight_candidates_batch_export_to_separate_real_videos(
         assert len(graphs) == len(short_sequences)
         for graph in graphs:
             xml = graph.read_text(encoding="utf-8")
-            assert '<property name="family">Arial</property>' in xml
-            assert '<property name="fgcolour">0x00ff00ff</property>' in xml
-            assert '<property name="shadow">' in xml
+            nodes = [node for node in ET.fromstring(xml).findall("producer")
+                     if node.findtext("property[@name='mediaflow:subtitle_renderer']") == "libass"]
+            assert nodes
+            for node in nodes:
+                image = QImage(node.findtext("property[@name='resource']").replace("%06d", "000000"))
+                assert not image.isNull()
+                assert any(image.pixelColor(x, y).green() > 200
+                           and image.pixelColor(x, y).red() < 20
+                           for y in range(image.height()) for x in range(image.width()))
         for output in outputs:
             probe = MediaProbe(paths).probe(
                 output,
@@ -2742,24 +2758,15 @@ def test_subtitle_placement_is_burned_and_exported_as_external_srt(tmp_path: Pat
         segment = SubtitleSegment(
             document_id=document.id,
             start_frame=5,
-            end_frame=20,
+            end_frame=10,
             text="HELLO MEDIAFLOW",
         )
-        repository.subtitles.create_subtitle_document(document, [segment])
+        second = SubtitleSegment(document_id=document.id, start_frame=12, end_frame=20,
+                                 text="WORLD MEDIAFLOW")
+        repository.subtitles.create_subtitle_document(document, [segment, second])
         repository.subtitles.place_subtitle_document(document.id, subtitle_track.id)
         state = editor.state
-        preset = ExportPreset(
-            name="Subtitle Test",
-            format=ExportFormat.H264,
-            container="mp4",
-            encoder_policy={"mode": "software"},
-            audio_codec=None,
-            pixel_format="yuv420p",
-            quality_value=18,
-            preset="veryfast",
-            gop_frames=25,
-            burn_subtitle_track_id=subtitle_track.id,
-        )
+        preset = ExportPreset(name="Subtitle Test", format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec=None, pixel_format="yuv420p", quality_value=18, preset="veryfast", gop_frames=25, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=None)])
         result = MltExportService(
             TimelineCompiler(repository, RuntimeContext.discover().paths), paths
         ).export(
@@ -2775,8 +2782,11 @@ def test_subtitle_placement_is_burned_and_exported_as_external_srt(tmp_path: Pat
             for item in result.output_path.parent.iterdir()
             if item.is_file() and item.name.startswith(".mf-")
         ]
-        without_text, with_text = _frame_rgb_means(result.output_path, paths, [2, 10])
-        assert sum(with_text) > sum(without_text) + 2.0
+        before, first, gap, last, after = _frame_rgb_means(result.output_path, paths, [2, 7, 11, 15, 24])
+        assert sum(first) > sum(before) + 2.0
+        assert sum(last) > sum(before) + 2.0
+        assert sum(gap) < sum(before) + 0.5
+        assert sum(after) < sum(before) + 0.5
 
 
 def test_external_subtitle_conflict_prevents_render_before_video_is_published(
@@ -2980,8 +2990,55 @@ with reserve_outputs((video, sidecar), runtime_dir=runtime_dir):
         assert "TRANSACTIONAL SUBTITLE" in sidecar.read_text(encoding="utf-8-sig")
 
 
-def test_export_style_watermark_and_trim_reach_the_rendered_video(tmp_path: Path) -> None:
+def test_export_subtitle_scope_preserves_crossing_and_overlapping_cues(tmp_path: Path) -> None:
     paths = RuntimeContext.discover().paths
+    source = tmp_path / "subtitle-scope.mp4"
+    _generate_color_media(source, paths, "black")
+    with ProjectRepository.create(tmp_path / "Subtitle Scope", "Subtitle Scope") as repository:
+        assets = AssetService(repository, MediaProbe(paths))
+        asset = assets.adopt_main_profile_from_video(assets.import_external(source).id)
+        project = repository.projects.get_project()
+        editor = TimelineEditor(repository, project.main_sequence_id)
+        video = editor.add_track(TrackKind.VIDEO)
+        subtitles = editor.add_track(TrackKind.SUBTITLE)
+        editor.add_clip(track_id=video.id, asset_id=asset.id, timeline_start=0, source_in=0, duration=75)
+        document = SubtitleDocument(project_id=project.id, asset_id=asset.id, language="zh")
+        segments = [
+            SubtitleSegment(document_id=document.id, start_frame=start, end_frame=end, text=text)
+            for start, end, text in [
+                (0, 10, "before"), (10, 30, "crossing start"), (30, 40, "inside"),
+                (35, 55, "overlapping"), (40, 60, "crossing end"), (50, 75, "after"),
+            ]
+        ]
+        repository.subtitles.create_subtitle_document(document, segments)
+        repository.subtitles.place_subtitle_document(document.id, subtitles.id)
+        compiler = TimelineCompiler(repository, paths)
+        full = ET.fromstring(compiler.compile(editor.state, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitles.id, style=None)]).xml)
+        scoped = ET.fromstring(compiler.compile(editor.state, subtitle_frame_range=(20, 50), subtitle_burn_in=[SubtitleBurnIn(track_id=subtitles.id, style=None)]).xml)
+        def subtitle_playlist(root):
+            producer = root.find("producer/property[@name='mediaflow:subtitle_renderer']/..")
+            return next(playlist for playlist in root.findall("playlist")
+                        if playlist.find(f"entry[@producer='{producer.get('id')}']") is not None)
+        full_entries = subtitle_playlist(full).findall("entry")
+        scoped_playlist = subtitle_playlist(scoped)
+        assert len(full_entries) == 8
+        assert scoped_playlist.find("blank").get("length") == "20"
+        assert [int(node.get("repeat")) for node in scoped_playlist.findall("entry")] == [10, 5, 5, 10]
+        def bitmap_sources(root):
+            paths = root.findall("producer/property[@name='mediaflow:subtitle_sequence_manifest']")
+            return {item["source_sha256"] for node in paths
+                    for item in json.loads(Path(node.text).read_text(encoding="utf-8"))["files"]}
+        assert bitmap_sources(scoped) <= bitmap_sources(full)
+        assert len(bitmap_sources(scoped)) == 4
+        assert scoped.find("tractor[@id='tractor0']").get("out") == "74"
+
+
+@pytest.mark.parametrize("processing", ["cpu", "gpu"])
+def test_export_style_watermark_and_trim_reach_the_rendered_video(tmp_path: Path, processing: str) -> None:
+    paths = RuntimeContext.discover().paths
+    from mediaflow.infrastructure.mlt.gpu_processing import probe_gpu_processing
+    if processing == "gpu" and not probe_gpu_processing(paths).available:
+        pytest.skip("GPU composition is unavailable on this machine")
     source = tmp_path / "black.mp4"
     watermark_source = tmp_path / "watermark.png"
     _generate_color_media(source, paths, "black")
@@ -3043,37 +3100,20 @@ def test_export_style_watermark_and_trim_reach_the_rendered_video(tmp_path: Path
             width_ratio=0.2,
             opacity=0.8,
         )
-        preset = ExportPreset(
-            name="Styled Trim Test",
-            format=ExportFormat.H264,
-            container="mp4",
-            encoder_policy={"mode": "software"},
-            audio_codec=None,
-            pixel_format="yuv420p",
-            quality_value=18,
-            preset="veryfast",
-            gop_frames=25,
-            burn_subtitle_track_id=subtitle_track.id,
-            subtitle_style=style,
-            watermark=watermark,
-        )
+        preset = ExportPreset(name="Styled Trim Test", video_processing=processing, format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec=None, pixel_format="yuv420p", quality_value=18, preset="veryfast", gop_frames=25, watermark=watermark, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=style)])
         editor.set_sequence_in_out(20, 70)
         compiler = TimelineCompiler(repository, RuntimeContext.discover().paths)
-        graph = compiler.compile(
-            editor.state,
-            subtitle_track_id=subtitle_track.id,
-            subtitle_style=style,
-            watermark=watermark,
-        )
+        graph = compiler.compile(editor.state, watermark=watermark, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=style)])
         assert str(watermark_source.resolve()) in graph.xml
-        assert '<property name="family">Arial</property>' in graph.xml
-        assert '<property name="fgcolour">0x00ff00ff</property>' in graph.xml
-        assert '<property name="olcolour">0x0000ffff</property>' in graph.xml
-        assert '<property name="halign">left</property>' in graph.xml
-        assert '<property name="valign">top</property>' in graph.xml
-        assert '<property name="shadow">1</property>' in graph.xml
-        assert '<property name="pad">2</property>' in graph.xml
-        assert "62%/54.1111%:20%x17.7778%:80%" in graph.xml
+        assert '<property name="mediaflow:subtitle_renderer">libass</property>' in graph.xml
+        assert "qtext" not in graph.xml and "dynamictext" not in graph.xml
+        geometry = ET.fromstring(graph.xml).findtext(
+            "tractor/transition[@id='watermark_composite']/property[@name='rect']")
+        profile = editor.state.sequence.profile
+        assert [float(value) for value in geometry.split()] == pytest.approx([
+            profile.width * .62, profile.height * .5411111111,
+            profile.width * .2, profile.height * .1777777778, .8,
+        ], abs=.001)
 
         result = MltExportService(compiler, paths).export(
             editor.state,

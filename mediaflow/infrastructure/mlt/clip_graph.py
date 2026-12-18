@@ -30,6 +30,8 @@ class MltClipGraph:
         transition_tail_frames: int,
         native_preview: bool,
         visual_effect_resources: Mapping[str, Path],
+        gpu_processing: bool = False,
+        profile_size: tuple[int, int] | None = None,
     ) -> None:
         speed = clip.speed_numerator / clip.speed_denominator
         service = (
@@ -94,6 +96,8 @@ class MltClipGraph:
             producer_start=producer_start,
             native_preview=native_preview,
             visual_effect_resources=visual_effect_resources,
+            gpu_processing=gpu_processing,
+            profile_size=profile_size,
         )
 
     def append_color_pipeline(
@@ -170,6 +174,8 @@ class MltClipGraph:
         producer_start: int,
         native_preview: bool,
         visual_effect_resources: Mapping[str, Path],
+        gpu_processing: bool = False,
+        profile_size: tuple[int, int] | None = None,
     ) -> None:
         transform = clip.transform
         transform_points = sampled_clip_transform_points(clip)
@@ -268,25 +274,42 @@ class MltClipGraph:
                     "out": str(producer_start + clip.duration - 1),
                 },
             )
-            MltGraph.property(filter_element, "mlt_service", "affine" if native_preview else "qtblend")
+            MltGraph.property(filter_element, "mlt_service",
+                              "movit.rect" if gpu_processing else "affine" if native_preview else "qtblend")
 
             def rect_value(value: ClipTransform) -> str:
-                width = max(0.01, value.scale_x) * 100.0
-                height = max(0.01, value.scale_y) * 100.0
-                return f"{value.x:g}%/{value.y:g}%:{width:g}%x{height:g}%:{value.opacity * 100:g}%"
+                if profile_size is None:
+                    raise ValueError("Clip transforms require the project profile size")
+                width, height = profile_size
+                return (f"{width * value.x / 100:g} {height * value.y / 100:g} "
+                        f"{width * max(0.01, value.scale_x):g} "
+                        f"{height * max(0.01, value.scale_y):g} "
+                        f"{1 if gpu_processing else value.opacity:g}")
 
             rect = rect_value(transform)
             rotation = f"{transform.rotation:g}"
             if clip.transform_keyframes:
                 points = {
-                    producer_start + frame: value
+                    frame: value
                     for frame, value in transform_points
                 }
                 final_value = points[max(points)]
-                points[producer_start + clip.duration - 1] = final_value
+                points[clip.duration - 1] = final_value
                 rect = ";".join(f"{frame}={rect_value(value)}" for frame, value in sorted(points.items()))
                 rotation = ";".join(f"{frame}={value.rotation:g}" for frame, value in sorted(points.items()))
-            if native_preview:
+            if gpu_processing:
+                MltGraph.property(filter_element, "rect", rect)
+                MltGraph.property(filter_element, "distort", "1")
+                MltGraph.property(filter_element, "fill", "1")
+                opacity = ET.SubElement(producer, "filter", {
+                    "id": f"opacity_{clip.id}", "in": str(producer_start),
+                    "out": str(producer_start + clip.duration - 1),
+                })
+                MltGraph.property(opacity, "mlt_service", "movit.opacity")
+                opacity_points = ";".join(f"{frame}={value.opacity:g}" for frame, value in transform_points)
+                MltGraph.property(opacity, "opacity", opacity_points if clip.transform_keyframes
+                                  else f"{transform.opacity:g}")
+            elif native_preview:
                 MltGraph.property(filter_element, "transition.rect", rect)
                 MltGraph.property(filter_element, "transition.rotate_z", rotation)
             else:

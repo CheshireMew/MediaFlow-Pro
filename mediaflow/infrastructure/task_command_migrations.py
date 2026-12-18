@@ -25,6 +25,7 @@ from mediaflow.domain.task_commands import (
     WorkflowTaskLink,
 )
 from mediaflow.domain.translation import validate_translation_mode
+from mediaflow.infrastructure.export_preset_migration import upgrade_export_presets
 from mediaflow.infrastructure.storage_paths import default_media_root
 
 
@@ -65,7 +66,7 @@ def migrate_stored_task_command(
             workflow=workflow,
         )
     if task_kind == TaskKind.EXPORT:
-        preset = ExportPreset.model_validate(values["preset"]) if values.get("preset") else None
+        preset = ExportPreset.model_validate(upgrade_export_presets(values["preset"])) if values.get("preset") else None
         if values.get("candidate_ids"):
             return ExportHighlightsCommand(
                 sequence_id=str(values["sequence_id"]),

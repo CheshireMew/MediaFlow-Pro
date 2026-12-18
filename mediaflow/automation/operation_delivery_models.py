@@ -8,7 +8,7 @@ from mediaflow.domain.audio import AudioBus, AudioEffect
 from mediaflow.domain.enums import (
     ExportFormat,
 )
-from mediaflow.domain.exports import ExportPreset
+from mediaflow.domain.exports import ExportPreset, SubtitleBurnIn
 from mediaflow.domain.model_base import DomainModel
 from mediaflow.domain.task_commands import SequenceBuildUnit, TaskCommand
 from mediaflow.domain.tasks import Task
@@ -50,6 +50,7 @@ class PreviewRenderArguments(SequenceArguments):
 
 class PreviewFramesRenderArguments(PreviewRenderArguments):
     frames: list[int] = Field(min_length=1, max_length=24)
+    subtitle_burn_in: list[SubtitleBurnIn] | None = None
 
     @model_validator(mode="after")
     def valid_frames(self) -> PreviewFramesRenderArguments:
@@ -143,6 +144,7 @@ class PreviewFramesRenderResult(DomainModel):
     content_revision: int = Field(ge=0)
     preview_graph: str
     frames: list[PreviewProofFrame]
+    subtitle_track_ids: list[str] = Field(default_factory=list)
 
 
 class FcpxmlExportResult(DomainModel):

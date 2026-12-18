@@ -333,6 +333,8 @@ def prepare_runtime(
     for executable in (paths.ffmpeg, paths.ffprobe, paths.melt, paths.chromium):
         _make_executable(executable)
     _require_runtime_layout(paths)
+    from scripts.prepare_subtitle_runtime import prepare_subtitle_runtime
+    prepare_subtitle_runtime(paths)
     return paths
 
 

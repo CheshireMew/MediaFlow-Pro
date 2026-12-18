@@ -87,6 +87,7 @@ class RuntimePaths:
     native_qml: Path | None = None
     chromium: Path | None = None
     render_identity: RenderRuntimeIdentity | None = None
+    subtitle_library: Path | None = None
 
     @classmethod
     def from_contract(
@@ -120,6 +121,8 @@ class RuntimePaths:
                 contract.chromium_directory(root) / contract.playwright.executable
             ).resolve(),
             render_identity=_render_identity(contract, native_qml),
+            subtitle_library=(root / "libass" / contract.target.key / "libass-9.dll"
+                              if contract.target.operating_system == "windows" else None),
         )
 
     def project_cache_dir(self, project_dir: str | Path) -> Path:

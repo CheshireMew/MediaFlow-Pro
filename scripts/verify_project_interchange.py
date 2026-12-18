@@ -90,7 +90,7 @@ def _generate_source(output: Path) -> None:
 
 def _preset(subtitle_track_id: str):
     from mediaflow.domain.enums import ExportFormat
-    from mediaflow.domain.exports import ExportPreset, SubtitleStyle, VideoEncoderPolicy
+    from mediaflow.domain.exports import ExportPreset, SubtitleBurnIn, SubtitleStyle, VideoEncoderPolicy
 
     return ExportPreset(
         name="Portable H.264 with bundled subtitles",
@@ -102,8 +102,9 @@ def _preset(subtitle_track_id: str):
         quality_value=18,
         preset="veryfast",
         gop_frames=25,
-        burn_subtitle_track_id=subtitle_track_id,
-        subtitle_style=SubtitleStyle(font_family="LXGW WenKai"),
+        subtitle_burn_in=[
+            SubtitleBurnIn(track_id=subtitle_track_id, style=SubtitleStyle(font_family="LXGW WenKai")),
+        ],
     )
 
 

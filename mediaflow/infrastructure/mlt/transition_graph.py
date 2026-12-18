@@ -26,6 +26,7 @@ class MltTransitionGraph:
         item: Transition,
         clips: dict[str, Clip],
         assets: dict[str, Asset],
+        *, gpu_processing: bool = False,
     ) -> None:
         left = clips[item.left_clip_id]
         right = clips[item.right_clip_id]
@@ -69,7 +70,8 @@ class MltTransitionGraph:
         )
         MltGraph.property(video, "a_track", "0")
         MltGraph.property(video, "b_track", "1")
-        MltGraph.property(video, "mlt_service", self.TRANSITION_SERVICES[item.kind])
+        MltGraph.property(video, "mlt_service",
+                          "movit.mix" if gpu_processing else self.TRANSITION_SERVICES[item.kind])
         MltGraph.property(video, "mediaflow:kind", item.kind.value)
         if item.kind == TransitionKind.WIPE_LEFT:
             MltGraph.property(video, "geometry", "0=0%/0%:100%x100%; 1=0%/0%:0%x100%")

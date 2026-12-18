@@ -178,28 +178,19 @@ class SubtitleViewController(ControllerFacet[SubtitlePresentationScope]):
             ),
         )
 
-    @Slot(int, result=str)
-    def subtitleTextAtFrame(self, frame: int) -> str:
-        if not self._session.state.presentation.preview_subtitles:
-            return ""
-        index = (
-            bisect_right(self._session.state.presentation.preview_subtitles, frame, key=lambda item: item[0])
-            - 1
-        )
-        if index >= 0:
-            start, end, text = self._session.state.presentation.preview_subtitles[index]
-            if start <= frame < end:
-                return text
-        return ""
-
-    @Slot(str, int, result=str)
-    def subtitleTextForTrackAtFrame(self, track_id: str, frame: int) -> str:
-        subtitles = self._session.state.presentation.preview_subtitles_by_track.get(track_id, [])
-        if not subtitles:
-            return ""
-        index = bisect_right(subtitles, frame, key=lambda item: item[0]) - 1
-        if index >= 0:
-            start, end, text = subtitles[index]
-            if start <= frame < end:
-                return text
-        return ""
+    @Slot(int, result=list)
+    @Slot(int, "QVariantList", result=list)
+    def subtitleRenderSpecsAtFrame(self, frame: int, selections: list | None = None) -> list[dict]:
+        presentation = self._session.state.presentation
+        choices = ([{"track_id": track_id} for track_id in presentation.preview_subtitles_by_track]
+                   if selections is None else selections)
+        result = []
+        for choice in choices:
+            track_id = str(choice.get("track_id", ""))
+            intervals = presentation.preview_subtitle_intervals.get(track_id, [])
+            index = bisect_right(intervals, frame, key=lambda item: item[0]) - 1
+            if index < 0 or frame >= intervals[index][1]:
+                continue
+            result.append({"track_id": track_id, "texts": list(intervals[index][2]),
+                "style": choice.get("style") or presentation.preview_subtitle_styles.get(track_id, {})})
+        return result

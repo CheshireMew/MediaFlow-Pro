@@ -1041,7 +1041,7 @@ def verify_workflow_chain(project_parent: Path) -> None:
         controller.export.exportSequenceWithOptions(
             "h264",
             QUrl.fromLocalFile(str(main_output)).toString(),
-            {"burnSubtitleTrackId": main_subtitle_track.id, "preset": "veryfast"},
+            {"subtitleBurnIn": [{"track_id": main_subtitle_track.id}], "preset": "veryfast"},
         )
         wait_export(controller, main_output, errors=errors)
         deadline = time.monotonic() + 30
@@ -1093,7 +1093,7 @@ def verify_workflow_chain(project_parent: Path) -> None:
         controller.export.exportSequenceWithOptions(
             "h264",
             QUrl.fromLocalFile(str(short_output)).toString(),
-            {"burnSubtitleTrackId": short_subtitle_track.id, "preset": "veryfast"},
+            {"subtitleBurnIn": [{"track_id": short_subtitle_track.id}], "preset": "veryfast"},
         )
         wait_export(controller, short_output, errors=errors)
 

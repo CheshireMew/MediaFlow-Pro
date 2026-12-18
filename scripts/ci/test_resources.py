@@ -26,6 +26,16 @@ RUNTIME_TEST_SOURCES = frozenset(
 )
 RUNTIME_TEST_PREFIXES = ("tests/v2/desktop/", "tests/v2/integration/")
 RUNTIME_TEST_NODE_PREFIXES = (
+    "tests/v2/infrastructure/test_libass_composition.py::test_libass_renders_plain_text_multiline_and_style",
+    "tests/v2/infrastructure/test_libass_composition.py::test_subtitle_cache_and_preview_use_identical_pixels",
+    "tests/v2/infrastructure/test_libass_composition.py::test_qml_loads_real_libass_image_provider",
+    "tests/v2/infrastructure/test_libass_composition.py::test_export_subtitle_controls_share_the_domain_defaults",
+    "tests/v2/infrastructure/test_libass_composition.py::test_export_subtitle_selections_keep_each_tracks_style",
+    "tests/v2/infrastructure/test_libass_composition.py::test_export_controls_keep_backend_quality_and_hardware_defaults",
+    "tests/v2/infrastructure/test_libass_composition.py::test_gpu_failure_recovers_through_real_cpu_export",
+    "tests/v2/infrastructure/test_libass_composition.py::test_gpu_policy_preserves_hdr_and_forced_gpu_does_not_silently_fall_back",
+    "tests/v2/infrastructure/test_libass_composition.py::test_real_transform_with_trimmed_source_uses_clip_local_frames",
+    "tests/v2/infrastructure/test_multitrack_subtitles.py::test_real_export_keeps_three_styles_timing_and_frame_range",
     "tests/v2/application/test_remote_timeline_cache.py::"
     "test_remote_commands_apply_the_actual_committed_patch_and_replay_invalidates_cache",
     "tests/v2/infrastructure/test_archive_recovery_contract.py::"

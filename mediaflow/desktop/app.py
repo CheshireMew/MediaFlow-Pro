@@ -28,6 +28,7 @@ from mediaflow.desktop.runtime_directory_management import (
     configure_runtime_environment,
     set_saved_runtime_directory,
 )
+from mediaflow.desktop.subtitle_image_provider import SubtitleImageProvider
 from mediaflow.domain.product_identity import PRODUCT_NAME
 from mediaflow.environment import DESKTOP_SETTINGS_PATH_VARIABLE
 from mediaflow.infrastructure.application_logging import (
@@ -35,6 +36,7 @@ from mediaflow.infrastructure.application_logging import (
     shutdown_application_logging,
 )
 from mediaflow.infrastructure.font_assets import register_application_fonts
+from mediaflow.infrastructure.runtime_context import RuntimeContext
 from mediaflow.infrastructure.runtime_paths import (
     configured_runtime_directory,
     runtime_directory,
@@ -103,6 +105,9 @@ def create_engine(
 ) -> tuple[QQmlApplicationEngine, EditorControllers]:
     install_desktop_service_waiter()
     engine = QQmlApplicationEngine(app)
+    subtitle_provider = SubtitleImageProvider(RuntimeContext.discover().paths)
+    engine.addImageProvider("libass", subtitle_provider)
+    engine.destroyed.connect(subtitle_provider.close)
     qml_errors: list[str] = []
     engine.warnings.connect(lambda warnings: qml_errors.extend(item.toString() for item in warnings))
     api = application or create_desktop_editor_application()

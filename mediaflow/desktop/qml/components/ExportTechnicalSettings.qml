@@ -14,6 +14,8 @@ ColumnLayout {
 
     function restore(value) {
         const advanced = value.advanced || {}
+        videoProcessing.currentIndex = videoProcessing.indexOfValue(value.video_processing || "auto")
+        qualityCheckProfile.currentIndex = qualityCheckProfile.indexOfValue(value.quality_check_profile || "standard")
         pixelFormatField.text = value.pixel_format || root.format.pixelFormat
         presetField.text = value.preset || presetField.text
         qualityValue.value = Number(value.quality_value ?? qualityValue.value)
@@ -69,8 +71,46 @@ ColumnLayout {
             gopFrames: Number(gopFrames.value),
             audioCodec: root.videoEnabled ? audioCodecField.text : root.format.audioCodec,
             audioBitrate: Number(audioBitrate.value) * 1000,
+            videoProcessing: String(videoProcessing.currentValue),
+            qualityCheckProfile: String(qualityCheckProfile.currentValue),
             advanced: advanced
         }
+    }
+
+    Text {
+        visible: root.videoEnabled
+        text: qsTr("画面合成")
+        color: Theme.textMuted
+        font.pixelSize: Theme.fontSizeCaption
+    }
+    AppComboBox {
+        id: videoProcessing
+        objectName: "exportVideoProcessing"
+        Layout.fillWidth: true
+        visible: root.videoEnabled
+        textRole: "label"
+        valueRole: "value"
+        model: [
+            {label: qsTr("自动（录屏加字幕优先 CPU 并行）"), value: "auto"},
+            {label: qsTr("CPU 并行合成"), value: "cpu"},
+            {label: qsTr("GPU 合成（Movit/OpenGL）"), value: "gpu"}
+        ]
+    }
+    Text {
+        text: qsTr("成片检查")
+        color: Theme.textMuted
+        font.pixelSize: Theme.fontSizeCaption
+    }
+    AppComboBox {
+        id: qualityCheckProfile
+        objectName: "exportQualityCheckProfile"
+        Layout.fillWidth: true
+        textRole: "label"
+        valueRole: "value"
+        model: [
+            {label: qsTr("常规"), value: "standard"},
+            {label: qsTr("录屏（保留静态画面观察）"), value: "screen_recording"}
+        ]
     }
 
     Text {
@@ -111,10 +151,11 @@ ColumnLayout {
             }
             AppSpinBox {
                 id: qualityValue
+                objectName: "exportQualityValue"
                 Layout.fillWidth: true
                 from: 0
                 to: 63
-                value: root.format ? Number(root.format.qualityValue) : 18
+                value: root.format ? Number(root.format.qualityValue) : 20
                 editable: true
             }
         }

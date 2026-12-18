@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from mediaflow.application.timeline_clock import assets_in_timeline_clock
 from mediaflow.atomic_file import atomic_write_text
 from mediaflow.domain.enums import AssetKind, ColorMode, TrackKind
 from mediaflow.domain.exports import (
-    SubtitleStyle,
+    SubtitleBurnIn,
     WatermarkOverlay,
 )
 from mediaflow.domain.product_identity import PRODUCT_NAME
@@ -25,8 +26,10 @@ from mediaflow.infrastructure.web_render_target import WebRenderCache
 
 from .audio_graph import MltAudioGraph
 from .clip_graph import MltClipGraph
+from .gpu_processing import MltGpuProcessing
 from .graph import MltGraph
 from .source_registry import MltSourceRegistry
+from .subtitle_graph import MltSubtitleGraph
 from .transition_graph import MltTransitionGraph
 from .video_graph import MltVideoGraph
 
@@ -52,20 +55,27 @@ class TimelineCompiler:
         self._video_graph = MltVideoGraph(repository, self._clip_graph)
         self._audio_graph = MltAudioGraph(repository, self._clip_graph)
         self._transition_graph = MltTransitionGraph()
+        self._subtitle_graph = MltSubtitleGraph(repository, paths)
 
     def compile(
         self,
         state: TimelineState,
         *,
         use_proxies: bool = False,
-        subtitle_track_id: str | None = None,
-        subtitle_style: SubtitleStyle | None = None,
+        subtitle_burn_in: list[SubtitleBurnIn] | None = None,
         watermark: WatermarkOverlay | None = None,
         native_preview: bool = False,
         prefer_sdr_preview_proxy: bool = False,
         duration_frames: int | None = None,
+        subtitle_frame_range: tuple[int, int] | None = None,
+        gpu_processing: bool = False,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> MltDocument:
         profile = state.sequence.profile
+        if gpu_processing:
+            reason = MltGpuProcessing(self.paths, self.repository).unsupported_reason(state)
+            if reason:
+                raise ValueError(f"无法编译 GPU 合成图：{reason}")
         duration = max(1, state.duration_frames)
         if duration_frames is not None:
             if duration_frames < duration:
@@ -179,6 +189,8 @@ class TimelineCompiler:
                     else 0
                 ),
                 native_preview=native_preview,
+                gpu_processing=gpu_processing,
+                profile_size=(profile.width, profile.height),
                 visual_effect_resources=visual_effect_resources,
             )
 
@@ -189,6 +201,7 @@ class TimelineCompiler:
                 transition,
                 clips,
                 assets,
+                gpu_processing=gpu_processing,
             )
 
         ordered_tracks = sorted(state.tracks, key=lambda track: (track.position, track.id))
@@ -200,9 +213,19 @@ class TimelineCompiler:
             state,
             watermark,
             duration,
+            gpu_processing=gpu_processing,
         )
         if watermark_track is not None:
             sources.require_source(watermark_track[2])
+
+        subtitle_layers = [] if native_preview else self._subtitle_graph.append_layers(
+            root, state, subtitle_burn_in or [],
+            frame_range=subtitle_frame_range, gpu_processing=gpu_processing,
+            check_cancelled=check_cancelled,
+        )
+        for subtitle_layer in subtitle_layers:
+            for subtitle_path in subtitle_layer[1]:
+                sources.require_source(subtitle_path)
 
         audio_root_id = self._audio_graph.append_audio_graph(
             root,
@@ -232,6 +255,8 @@ class TimelineCompiler:
                 "track",
                 {"producer": watermark_track[0], "hide": "audio"},
             )
+        for subtitle_layer in subtitle_layers:
+            ET.SubElement(tractor, "track", {"producer": subtitle_layer[0], "hide": "audio"})
         if audio_root_id:
             ET.SubElement(tractor, "track", {"producer": audio_root_id, "hide": "video"})
         self._video_graph.append_layer_compositors(
@@ -239,6 +264,7 @@ class TimelineCompiler:
             video_tracks,
             duration,
             native_preview=native_preview,
+            gpu_processing=gpu_processing,
         )
         if watermark_track is not None:
             self._video_graph.append_watermark_compositor(
@@ -247,14 +273,16 @@ class TimelineCompiler:
                 duration=duration,
                 geometry=watermark_track[1],
                 native_preview=native_preview,
+                gpu_processing=gpu_processing,
             )
-        if not native_preview:
-            self._video_graph.append_subtitle_filters(
-                tractor,
-                state,
-                subtitle_track_id,
-                subtitle_style,
+        for index in range(len(subtitle_layers)):
+            b_track = len(video_tracks) + int(watermark_track is not None) + index
+            self._video_graph.append_subtitle_compositor(
+                tractor, b_track=b_track, duration=duration, gpu_processing=gpu_processing,
             )
+        MltGraph.property(
+            tractor, "mediaflow:processing_backend", "opengl-movit" if gpu_processing else "cpu",
+        )
 
         ET.indent(root, space="  ")
         xml = ET.tostring(root, encoding="unicode", xml_declaration=True)
@@ -266,22 +294,26 @@ class TimelineCompiler:
         destination: str | Path,
         *,
         use_proxies: bool = False,
-        subtitle_track_id: str | None = None,
-        subtitle_style: SubtitleStyle | None = None,
+        subtitle_burn_in: list[SubtitleBurnIn] | None = None,
         watermark: WatermarkOverlay | None = None,
         native_preview: bool = False,
         prefer_sdr_preview_proxy: bool = False,
         duration_frames: int | None = None,
+        subtitle_frame_range: tuple[int, int] | None = None,
+        gpu_processing: bool = False,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> MltDocument:
         document = self.compile(
             state,
             use_proxies=use_proxies,
-            subtitle_track_id=subtitle_track_id,
-            subtitle_style=subtitle_style,
+            subtitle_burn_in=subtitle_burn_in,
             watermark=watermark,
             native_preview=native_preview,
             prefer_sdr_preview_proxy=prefer_sdr_preview_proxy,
             duration_frames=duration_frames,
+            subtitle_frame_range=subtitle_frame_range,
+            gpu_processing=gpu_processing,
+            check_cancelled=check_cancelled,
         )
         path = Path(destination)
         atomic_write_text(path, document.xml)

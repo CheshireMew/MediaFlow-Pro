@@ -13,13 +13,21 @@ class MeltProgressObserver:
             raise ValueError("MLT progress requires a positive frame count")
         self.total_frames = int(total_frames)
         self.on_frame = on_frame
+        self.position = 0.0
+
+    def _report(self, frame: float) -> None:
+        self.position = max(self.position, frame)
+        self.on_frame(min(self.total_frames, self.position))
 
     def __call__(self, line: str) -> None:
         frame_match = _MELT_FRAME.search(line)
         if frame_match:
-            self.on_frame(min(self.total_frames, max(0, int(frame_match.group(1)) + 1)))
+            # Melt can report absolute frames for an exported in/out range.
+            # Keep the raw advancing clock for the stall watchdog even after
+            # the bounded UI progress has reached its displayed total.
+            self._report(max(0, int(frame_match.group(1)) + 1))
             return
         percent_match = _MELT_PERCENT.search(line)
         if percent_match:
             percent = min(100.0, max(0.0, float(percent_match.group(1))))
-            self.on_frame(self.total_frames * percent / 100.0)
+            self._report(self.total_frames * percent / 100.0)

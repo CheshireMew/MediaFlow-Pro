@@ -16,6 +16,7 @@ from mediaflow.application.transcript_editing import TranscriptEditingService
 from mediaflow.application.translation_service import TranslationService
 from mediaflow.domain.asr import AsrResult, AsrSegment, AsrWord
 from mediaflow.domain.enums import AssetKind, TrackKind
+from mediaflow.domain.exports import SubtitleBurnIn
 from mediaflow.domain.project import ProjectProfile
 from mediaflow.domain.sequence_audio import project_dialogue_transcript
 from mediaflow.domain.settings import LlmProviderSettings
@@ -273,12 +274,23 @@ def test_srt_import_edit_place_compile_and_export_use_one_document_boundary(tmp_
         )
         assert len(placements) == 2
 
-        compiled = TimelineCompiler(repository, RuntimeContext.discover().paths).compile(
-            repository.timeline.load_timeline(project.main_sequence_id),
-            subtitle_track_id=subtitle_track.id,
+        paths = RuntimeContext.discover().paths
+        media_path = tmp_path / "source.mp4"
+        generate_real_media(media_path, paths, width=320, height=180)
+        media = AssetService(repository, _media_probe()).import_external(media_path)
+        editor = TimelineEditor(repository, project.main_sequence_id)
+        video_track = editor.add_track(TrackKind.VIDEO)
+        duration = media.metadata.duration_frames
+        for index in range(3):
+            editor.add_clip(
+                track_id=video_track.id, asset_id=media.id,
+                timeline_start=index * duration, source_in=0, duration=duration,
+            )
+        compiled = TimelineCompiler(repository, paths).compile(
+            editor.state, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id)],
         )
-        assert "Hello MediaFlow Pro" in compiled.xml
-        assert "This is a subtitle editing test." in compiled.xml
+        assert 'name="mediaflow:subtitle_renderer">libass' in compiled.xml
+        assert 'name="mediaflow:subtitle_sequence_manifest"' in compiled.xml
         preview_graph = TimelineCompiler(repository, RuntimeContext.discover().paths).compile(
             repository.timeline.load_timeline(project.main_sequence_id)
         )

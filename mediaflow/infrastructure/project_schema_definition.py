@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 PROJECT_FILE_NAME = "project.mfp"
-PROJECT_SCHEMA_VERSION = 58
+PROJECT_SCHEMA_VERSION = 61
 MANAGED_DIRECTORIES = ("sources", "generated", "proxies", "cache", "exports")
 
 
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS sequence (
     archived INTEGER NOT NULL DEFAULT 0,
     timeline_revision INTEGER NOT NULL DEFAULT 0,
     multicam_groups_json TEXT NOT NULL DEFAULT '[]',
+    cut_comparison_json TEXT,
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS project_collection (
@@ -401,7 +402,10 @@ CREATE TABLE IF NOT EXISTS subtitle_track_document (
     PRIMARY KEY(track_id, document_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_subtitle_placement_source
-ON subtitle_placement(track_id, segment_id, COALESCE(clip_id, ''));
+ON subtitle_placement(track_id, segment_id, COALESCE(clip_id, '')) WHERE timing_overridden=0;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subtitle_placement_display_range
+ON subtitle_placement(track_id, segment_id, COALESCE(clip_id, ''), start_frame, end_frame)
+WHERE timing_overridden=1;
 CREATE TABLE IF NOT EXISTS audio_effect (
     id TEXT PRIMARY KEY,
     bus_id TEXT NOT NULL REFERENCES audio_bus(id) ON DELETE CASCADE,

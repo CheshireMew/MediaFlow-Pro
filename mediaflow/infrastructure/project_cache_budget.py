@@ -61,6 +61,7 @@ def _acquire_project_cache_budget(
     label: str,
     expected_files: int = 1,
     check_cancelled: Callable[[], None] | None = None,
+    replace_reservation: ProjectCacheReservation | None = None,
 ) -> tuple[dict[str, Any], ProjectCacheReservation]:
     if expected_new_bytes is None:
         raise RuntimeError(f"{label} storage preflight blocked: peak estimate is unknown")
@@ -72,6 +73,12 @@ def _acquire_project_cache_budget(
     ownership = managed_root_ownership(projects_root)
     ledger_path = cache_reservation_ledger_path()
     project_key = str(selected)
+    if replace_reservation is not None and (
+        replace_reservation._released
+        or replace_reservation.ledger_path != ledger_path
+        or replace_reservation.projects_root != projects_root
+    ):
+        raise ValueError("Cannot refresh an inactive or unrelated cache reservation")
     allocated_peak = allocated_growth_bound(selected, expected_new_bytes, files=expected_files)
     deferred_limit = min(
         PROJECT_CACHE_DEFERRED_RESERVATION_MAX_BYTES,
@@ -100,6 +107,15 @@ def _acquire_project_cache_budget(
     def inactive_ids(state: ProjectCacheLedger) -> set[str]:
         return set(state.reservations) - set(_active_project_cache_reservations(state.reservations))
 
+    def pending_before_replacement(state: ProjectCacheLedger) -> int:
+        reservations = state.reservations
+        if replace_reservation is not None:
+            reservations = {
+                key: value for key, value in reservations.items()
+                if key != replace_reservation.reservation_id
+            }
+        return _project_cache_pending_bytes(reservations)
+
     def admit(
         state: ProjectCacheLedger,
         project_inventory: dict[str, Any],
@@ -109,9 +125,18 @@ def _acquire_project_cache_budget(
     ) -> tuple[dict[str, Any], ProjectCacheReservation]:
         if check_cancelled is not None:
             check_cancelled()
-        reservation_id, state.reservations = _append_project_cache_reservation(
-            state.reservations, project_key=project_key, expected_new_bytes=allocated_peak
-        )
+        if replace_reservation is None:
+            reservation_id, state.reservations = _append_project_cache_reservation(
+                state.reservations, project_key=project_key, expected_new_bytes=allocated_peak
+            )
+        else:
+            reservation_id = replace_reservation.reservation_id
+            current = state.reservations.get(reservation_id)
+            if current is None:
+                raise RuntimeError(f"Cache reservation accounting was lost: {ledger_path}")
+            if current["project"] != project_key:
+                raise ValueError("Cannot refresh an unrelated cache reservation")
+            state.reservations[reservation_id] = {**current, "bytes": allocated_peak}
         pending = _project_cache_pending_bytes(state.reservations)
         # All pending bytes are conservatively charged against the destination
         # volume. Roots on other volumes still contribute to the global quota.
@@ -145,7 +170,10 @@ def _acquire_project_cache_budget(
                 deferred_limit=deferred_limit,
             )
         _write_project_cache_pending_reservations(ledger_path, projects_root, state)
-        return result, ProjectCacheReservation(ledger_path, projects_root, reservation_id)
+        reservation = replace_reservation or ProjectCacheReservation(
+            ledger_path, projects_root, reservation_id,
+        )
+        return result, reservation
 
     def try_deferred() -> tuple[dict[str, Any], ProjectCacheReservation] | None:
         before = read_state()
@@ -155,7 +183,7 @@ def _acquire_project_cache_budget(
             and before.registered_groups == groups
             and not inactive_ids(before)
             and not before.shared_projects
-            and _project_cache_pending_bytes(before.reservations) + allocated_peak <= deferred_limit
+            and pending_before_replacement(before) + allocated_peak <= deferred_limit
         ):
             project_inventory = storage_inventory.directory_inventory(
                 selected, check_cancelled=check_cancelled,
@@ -170,7 +198,7 @@ def _acquire_project_cache_budget(
                     and not inactive_ids(latest)
                     and not latest.shared_projects
                     and not project_inventory["has_hard_links"]
-                    and _project_cache_pending_bytes(latest.reservations) + allocated_peak <= deferred_limit
+                    and pending_before_replacement(latest) + allocated_peak <= deferred_limit
                 ):
                     _record_project_observation(
                         latest, project_key, project_inventory, before.observation_versions
@@ -334,3 +362,22 @@ def reserve_project_cache(
         reservation.release(error=error)
         raise
     return reservation
+
+
+def refresh_project_cache_reservation(
+    root: str | Path,
+    reservation: ProjectCacheReservation,
+    *,
+    expected_new_bytes: int,
+    label: str,
+    check_cancelled: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Measure realized writes and atomically replace this producer's remaining budget."""
+    report, _ = _acquire_project_cache_budget(
+        root,
+        expected_new_bytes=expected_new_bytes,
+        label=label,
+        check_cancelled=check_cancelled,
+        replace_reservation=reservation,
+    )
+    return report

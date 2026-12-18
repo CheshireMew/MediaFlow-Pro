@@ -14,6 +14,7 @@ from mediaflow.domain.runtime_capabilities import (
 from mediaflow.domain.settings import ServiceSettings
 from mediaflow.infrastructure.ffmpeg_runner import FfmpegRunner
 from mediaflow.infrastructure.ffprobe_runner import FfprobeRunner
+from mediaflow.infrastructure.libass_api import LibassApi, libass_library_path
 from mediaflow.infrastructure.runtime_components import RuntimeComponentService
 from mediaflow.infrastructure.runtime_context import RuntimeContext
 from mediaflow.infrastructure.runtime_contract import (
@@ -46,6 +47,7 @@ class RuntimeCapabilityInspector:
         ffmpeg = FfmpegRunner(paths.ffmpeg)
         ffprobe = FfprobeRunner(paths.ffprobe)
         capabilities = [
+            self._probe_libass(paths),
             self._probe_media_command(
                 "ffmpeg",
                 ffmpeg,
@@ -122,6 +124,18 @@ class RuntimeCapabilityInspector:
             runtime_root=str(paths.runtime_dir),
             capabilities=capabilities,
         )
+
+    @staticmethod
+    def _probe_libass(paths: RuntimePaths) -> RuntimeCapabilityStatus:
+        try:
+            api = LibassApi.for_paths(paths)
+            return RuntimeCapabilityStatus(
+                id="libass", status="ready", version=f"{api.version:#010x}", path=str(api.path),
+            )
+        except (OSError, RuntimeError) as error:
+            return RuntimeCapabilityStatus(
+                id="libass", status="unavailable", path=str(libass_library_path(paths)), reason=str(error),
+            )
 
     @staticmethod
     def _probe_speaker_diarization(

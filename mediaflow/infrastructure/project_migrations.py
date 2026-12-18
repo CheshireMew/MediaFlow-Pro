@@ -72,6 +72,9 @@ from .project_migrations_v55 import migrate_v54_to_v55
 from .project_migrations_v56 import migrate_v55_to_v56
 from .project_migrations_v57 import migrate_v56_to_v57
 from .project_migrations_v58 import migrate_v57_to_v58
+from .project_migrations_v59 import migrate_v58_to_v59
+from .project_migrations_v60 import migrate_v59_to_v60
+from .project_migrations_v61 import migrate_v60_to_v61
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +172,9 @@ PROJECT_MIGRATIONS = (
     ProjectMigration(55, 56, migrate_v55_to_v56),
     ProjectMigration(56, 57, migrate_v56_to_v57),
     ProjectMigration(57, 58, migrate_v57_to_v58),
+    ProjectMigration(58, 59, migrate_v58_to_v59),
+    ProjectMigration(59, 60, migrate_v59_to_v60),
+    ProjectMigration(60, 61, migrate_v60_to_v61),
 )
 
 MIGRATION_BY_SOURCE_VERSION = {migration.source_version: migration for migration in PROJECT_MIGRATIONS}

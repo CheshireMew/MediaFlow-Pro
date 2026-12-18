@@ -1765,6 +1765,17 @@ def test_default_export_uses_project_folder_and_avoids_existing_names(
         )
         monkeypatch.setattr(controllers.session.tasks, "start", capture_task)
 
+        default_preset = controllers.export.exportPresetData
+        assert default_preset == {"subtitle_burn_in": []}
+
+        from mediaflow.domain.exports import SubtitleBurnIn, SubtitleStyle
+
+        subtitles = controllers.session.state.binding.timeline.add_track(TrackKind.SUBTITLE)
+        style = SubtitleStyle(font_size=31, position_y=0.78)
+        controllers.session.state.binding.timeline.set_subtitle_track_style(subtitles.id, style)
+        default_preset = controllers.export.exportPresetData
+        assert default_preset["subtitle_burn_in"] == [{"track_id": subtitles.id, "style": None}]
+
         controllers.export.exportSequenceToDefaultLocation("h264", "mp4", {})
         first_output = Path(captured[-1].output_path)
         assert first_output == tmp_path / "Export Defaults" / "exports" / "主序列.mp4"
@@ -1783,6 +1794,27 @@ def test_default_export_uses_project_folder_and_avoids_existing_names(
         )
         assert Path(captured[-1].output_path) == confirmed_output
         assert captured[-1].overwrite is True
+        assert captured[-1].preset.encoder_policy.mode == "prefer_hardware"
+        assert captured[-1].preset.video_processing == "auto"
+
+        data = controllers.export.exportPresetData
+        # An explicit saved no-burn preset stays no-burn.
+        assert data["subtitle_burn_in"] == []
+        options = {"videoProcessing": "cpu", "qualityCheckProfile": "screen_recording",
+                   "subtitleBurnIn": [{"track_id": subtitles.id, "style": style.model_dump(mode="json")}]}
+        controllers.export.rememberExportSettings("h264", options)
+        restored = controllers.export.exportPresetData
+        assert restored["video_processing"] == "cpu"
+        assert restored["quality_check_profile"] == "screen_recording"
+        assert restored["subtitle_burn_in"][0]["style"] == style.model_dump(mode="json")
+        sequence_id = controllers.session.state.binding.active_sequence_id
+        saved = current.get_sequence(sequence_id).export_preset
+        assert saved.video_processing == "cpu" and saved.quality_check_profile == "screen_recording"
+        current.save_sequence_export_preset(sequence_id, saved.model_copy(update={"subtitle_burn_in": [SubtitleBurnIn(track_id=subtitles.id)]}))
+        changed = style.model_copy(update={"font_size": 34})
+        controllers.session.state.binding.timeline.set_subtitle_track_style(subtitles.id, changed)
+        assert controllers.export.exportPresetData["subtitle_burn_in"][0]["style"] is None
+        assert controllers.export.subtitleTrackOptions[0]["style"] == changed.model_dump(mode="json")
     finally:
         controllers.shutdown()
 

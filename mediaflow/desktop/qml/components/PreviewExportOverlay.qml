@@ -1,17 +1,54 @@
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Layouts
 import ".."
 
 Item {
     id: overlay
     property bool active: false
     property var watermark: ({})
-    property var subtitleStyle: ({})
     property url watermarkSource: ""
-    property string subtitleText: ""
+    property var subtitleRenderSpecs: []
     property int profileWidth: 1920
     property int profileHeight: 1080
+    property bool layersReady: false
+
+    function syncSubtitleLayers() {
+        const specs = overlay.subtitleRenderSpecs
+        const ids = specs.map(function(spec) { return String(spec.track_id) })
+        for (let index = subtitleLayers.count - 1; index >= 0; --index) {
+            if (ids.indexOf(subtitleLayers.get(index).trackId) < 0)
+                subtitleLayers.remove(index)
+        }
+        for (let index = 0; index < specs.length; ++index) {
+            const spec = specs[index]
+            const trackId = String(spec.track_id)
+            let current = -1
+            for (let row = 0; row < subtitleLayers.count; ++row) {
+                if (subtitleLayers.get(row).trackId === trackId) {
+                    current = row
+                    break
+                }
+            }
+            const texts = JSON.stringify(spec.texts)
+            const style = JSON.stringify(spec.style)
+            if (current < 0) {
+                subtitleLayers.insert(index, {trackId: trackId, textsJson: texts, styleJson: style})
+            } else {
+                if (current !== index)
+                    subtitleLayers.move(current, index, 1)
+                if (subtitleLayers.get(index).textsJson !== texts)
+                    subtitleLayers.setProperty(index, "textsJson", texts)
+                if (subtitleLayers.get(index).styleJson !== style)
+                    subtitleLayers.setProperty(index, "styleJson", style)
+            }
+        }
+    }
+
+    onSubtitleRenderSpecsChanged: if (layersReady) syncSubtitleLayers()
+    Component.onCompleted: {
+        layersReady = true
+        syncSubtitleLayers()
+    }
+    ListModel { id: subtitleLayers }
 
     Image {
         id: exportWatermarkPreview
@@ -34,41 +71,25 @@ Item {
         smooth: true
     }
 
-    Item {
-        id: subtitlePreviewGeometry
-        objectName: "exportSubtitlePreview"
-        readonly property bool styled: overlay.active
-        readonly property real positionX: Number(overlay.subtitleStyle.position_x ?? 0.5)
-        readonly property real positionY: Number(overlay.subtitleStyle.position_y ?? 0.88)
-        width: parent.width * 0.9
-        height: parent.height * 0.25
-        x: Math.max(0, Math.min(parent.width - width, parent.width * positionX - width / 2))
-        y: Math.max(0, Math.min(parent.height - height, parent.height * positionY - height / 2))
-        visible: overlay.subtitleText.length > 0
-
-        Rectangle {
-            anchors.fill: subtitlePreviewText
-            anchors.margins: -Math.max(0, Number(overlay.subtitleStyle.background_padding || 0)) * overlay.height / 540
-            visible: subtitlePreviewGeometry.styled && Boolean(overlay.subtitleStyle.background_enabled)
-            color: overlay.subtitleStyle.background_color || "#000000"
-            opacity: Number(overlay.subtitleStyle.background_opacity || 0)
-            radius: 2
-        }
-        Text {
-            id: subtitlePreviewText
-            objectName: "exportSubtitlePreviewText"
+    Repeater {
+        model: subtitleLayers
+        delegate: Image {
+            required property string trackId
+            required property string textsJson
+            required property string styleJson
+            objectName: "exportSubtitlePreview-" + trackId
             anchors.fill: parent
-            text: overlay.subtitleText
-            color: subtitlePreviewGeometry.styled ? overlay.subtitleStyle.font_color || "#FFFFFF" : "white"
-            font.family: subtitlePreviewGeometry.styled ? overlay.subtitleStyle.font_family || "Microsoft YaHei UI" : "Microsoft YaHei UI"
-            font.pixelSize: subtitlePreviewGeometry.styled ? Math.max(8, Number(overlay.subtitleStyle.font_size || 24) * overlay.height / 540) : Math.max(18, overlay.height * 0.055)
-            font.weight: subtitlePreviewGeometry.styled && Boolean(overlay.subtitleStyle.bold) ? Font.Bold : Font.DemiBold
-            font.italic: subtitlePreviewGeometry.styled && Boolean(overlay.subtitleStyle.italic)
-            style: Text.Outline
-            styleColor: subtitlePreviewGeometry.styled ? overlay.subtitleStyle.outline_color || "#000000" : "black"
-            wrapMode: Text.WordWrap
-            horizontalAlignment: !subtitlePreviewGeometry.styled || overlay.subtitleStyle.alignment === "center" ? Text.AlignHCenter : overlay.subtitleStyle.alignment === "right" ? Text.AlignRight : Text.AlignLeft
-            verticalAlignment: !subtitlePreviewGeometry.styled || overlay.subtitleStyle.multiline_alignment === "center" ? Text.AlignVCenter : overlay.subtitleStyle.multiline_alignment === "bottom" ? Text.AlignBottom : Text.AlignTop
+            visible: JSON.parse(textsJson).length > 0
+            source: visible ? "image://libass/" + encodeURIComponent(JSON.stringify({
+                width: overlay.profileWidth,
+                height: overlay.profileHeight,
+                texts: JSON.parse(textsJson),
+                style: JSON.parse(styleJson)
+            })) : ""
+            asynchronous: true
+            cache: false
+            fillMode: Image.Stretch
+            smooth: true
         }
     }
 }

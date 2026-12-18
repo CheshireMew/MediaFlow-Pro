@@ -9,7 +9,7 @@ from mediaflow.application.asset_service import AssetService
 from mediaflow.application.timeline_editor import TimelineEditor
 from mediaflow.composition import EditorProject
 from mediaflow.domain.enums import ExportFormat, TaskStatus, TrackKind
-from mediaflow.domain.exports import ExportPreset, SubtitleStyle
+from mediaflow.domain.exports import ExportPreset, SubtitleBurnIn, SubtitleStyle
 from mediaflow.domain.project import ProjectProfile
 from mediaflow.domain.settings import ServiceSettings
 from mediaflow.domain.subtitles import SubtitleDocument, SubtitleSegment
@@ -138,7 +138,7 @@ def test_render_snapshot_keeps_subtitles_and_buses_consistent_while_live_edits_c
             assert documents.content_revision() == revision
             result = frozen_runtime.export_sequence(
                 state,
-                _preset(burn_subtitle_track_id=track.id),
+                _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=track.id)]),
                 tmp_path / "snapshot.mp4",
                 overwrite=False,
                 progress=lambda _: None,
@@ -148,7 +148,7 @@ def test_render_snapshot_keeps_subtitles_and_buses_consistent_while_live_edits_c
             assert "LATER MANUAL EDIT" not in result.project_graph_path.read_text(encoding="utf-8")
             cold = MltExportService(TimelineCompiler(documents, paths), paths).export(
                 state,
-                _preset(burn_subtitle_track_id=track.id),
+                _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=track.id)]),
                 tmp_path / "cold.mp4",
             )
             assert _frame(result.output_path, paths) == _frame(cold.output_path, paths)
@@ -210,13 +210,39 @@ def test_visual_keys_follow_solo_and_inherited_style(tmp_path: Path):
         subtitle = _subtitles(repository, editor, asset)
         service = SegmentedExportService(repository, paths)
         unit = SequenceBuildUnit(id="whole", start_frame=0, end_frame=50)
-        preset = _preset(burn_subtitle_track_id=subtitle.id)
+        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle.id)])
         baseline = service._prepare_visual_unit(editor.state, preset, unit).cache_key
         editor.set_track_state(second.id, enabled=True, locked=False, muted=False, solo=True)
         assert service._prepare_visual_unit(editor.state, preset, unit).cache_key != baseline
         editor.set_track_state(second.id, enabled=True, locked=False, muted=False, solo=False)
         editor.set_subtitle_track_style(subtitle.id, SubtitleStyle(font_size=60))
         assert service._prepare_visual_unit(editor.state, preset, unit).cache_key != baseline
+
+
+def test_secondary_subtitle_style_invalidates_only_its_visual_unit(tmp_path: Path):
+    paths = replace(RuntimeContext.discover().paths, runtime_dir=configured_test_root() / "rt")
+    source = tmp_path / "source.mp4"
+    _video(source, paths, "black")
+    with ProjectRepository.create(tmp_path / "Project", "Multi cache",
+            ProjectProfile(width=160, height=90, fps_numerator=25)) as repository:
+        editor, asset = _timeline(repository, paths, source)
+        first = _subtitles(repository, editor, asset)
+        second = editor.add_track(TrackKind.SUBTITLE, "Late captions")
+        document = SubtitleDocument(project_id=asset.project_id, asset_id=asset.id, language="en")
+        repository.subtitles.create_subtitle_document(document, [SubtitleSegment(
+            document_id=document.id, start_frame=30, end_frame=45, text="LATE")])
+        repository.subtitles.place_subtitle_document(document.id, second.id)
+        service = SegmentedExportService(repository, paths)
+        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=first.id), SubtitleBurnIn(track_id=second.id)])
+        units = [SequenceBuildUnit(id="a", start_frame=0, end_frame=25),
+                 SequenceBuildUnit(id="b", start_frame=25, end_frame=50)]
+        before = [service._prepare_visual_unit(editor.state, preset, unit).cache_key for unit in units]
+        audio_before = service._audio_key(service._audio_state(editor.state), preset, duration_frames=50)
+        editor.set_subtitle_track_style(second.id, SubtitleStyle(font_size=31))
+        after = [service._prepare_visual_unit(editor.state, preset, unit).cache_key for unit in units]
+        assert before[0] == after[0] and before[1] != after[1]
+        assert service._audio_key(service._audio_state(editor.state), preset, duration_frames=50) == audio_before
+
 
 
 def test_segmented_export_publishes_full_sidecars_and_rolls_back_the_set(
@@ -339,7 +365,7 @@ def test_warm_visual_result_changes_with_inherited_style_and_matches_cold(tmp_pa
     ) as repository:
         editor, asset = _timeline(repository, paths, source)
         subtitle = _subtitles(repository, editor, asset)
-        preset = _preset(burn_subtitle_track_id=subtitle.id)
+        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle.id)])
         service = SegmentedExportService(repository, paths)
         units = [SequenceBuildUnit(id="a", start_frame=0, end_frame=50)]
         first = service.build(

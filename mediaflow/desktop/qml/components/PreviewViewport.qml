@@ -24,12 +24,11 @@ Rectangle {
     property bool hdrEnabled: false
     property int profileWidth: 1920
     property int profileHeight: 1080
-    property string subtitleText: ""
+    property var subtitleRenderSpecs: []
     property bool exportPreviewActive: false
     property bool transformInteractionEnabled: true
     property var exportPreviewOptions: ({})
     property url watermarkSource: ""
-    readonly property var subtitlePreviewStyle: exportPreviewOptions.subtitleStyle || ({})
     readonly property var watermarkPreview: exportPreviewOptions.watermark || ({})
     readonly property int position: preview.position
     readonly property int duration: preview.duration
@@ -38,6 +37,12 @@ Rectangle {
     readonly property int bufferedFrames: preview.bufferedFrames
     readonly property bool playbackRequested: pendingPlaybackMode !== 0
     property alias playbackRate: preview.playbackRate
+
+    readonly property bool loading: preparationState === "preparing"
+        || (source.length > 0 && duration <= 0 && preview.errorString.length === 0
+            && ["failed", "cancelled", "paused"].indexOf(preparationState) < 0)
+    readonly property bool playbackReady: duration > 0 && source.length > 0
+        && preview.errorString.length === 0 && !loading
 
     property int playbackRangeStart: -1
     property int playbackRangeEnd: -1
@@ -380,9 +385,8 @@ Rectangle {
             anchors.fill: parent
             active: root.exportPreviewActive
             watermark: root.watermarkPreview
-            subtitleStyle: root.subtitlePreviewStyle
             watermarkSource: root.watermarkSource
-            subtitleText: root.subtitleText
+            subtitleRenderSpecs: root.playbackReady ? root.subtitleRenderSpecs : []
             profileWidth: root.profileWidth
             profileHeight: root.profileHeight
         }

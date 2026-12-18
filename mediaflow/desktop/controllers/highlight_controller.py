@@ -251,7 +251,7 @@ class HighlightController(ControllerFacet[CreativeControllerScope]):
                 output_dir=str(output_dir),
                 preset=preset,
                 burn_subtitles=(
-                    bool(saved_video_preset.burn_subtitle_track_id) if saved_video_preset else True
+                    bool(saved_video_preset.subtitle_burn_in) if saved_video_preset else True
                 ),
             ),
             [candidate.asset_id for candidate in candidates],

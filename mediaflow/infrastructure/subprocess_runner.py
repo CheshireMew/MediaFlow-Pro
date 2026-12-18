@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from queue import Empty, Queue
+
+
+def background_creation_flags() -> int:
+    """Keep media preparation and encoding behind interactive playback on Windows."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+
+
+def background_thread_count() -> int:
+    return min(4, max(1, (os.cpu_count() or 2) // 2))
 
 
 def run_cancellable(
@@ -70,10 +80,15 @@ def run_cancellable_streaming(
     encoding: str = "utf-8",
     errors: str = "replace",
     timeout: float | None = None,
+    progress_timeout: float | None = None,
+    progress_position: Callable[[], float] | None = None,
     split_carriage_returns: bool = False,
     creationflags: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     """Run a text process while consuming both output pipes continuously."""
+
+    if progress_timeout is not None and (progress_timeout <= 0 or progress_position is None):
+        raise ValueError("A positive progress timeout requires a progress position")
 
     process = subprocess.Popen(
         list(command),
@@ -129,6 +144,8 @@ def run_cancellable_streaming(
     for reader in readers:
         reader.start()
     started = time.monotonic()
+    last_progress_at = started
+    last_position = progress_position() if progress_position else 0.0
     closed_streams = 0
     try:
         while closed_streams < 2 or process.poll() is None:
@@ -136,6 +153,13 @@ def run_cancellable_streaming(
                 check_cancelled()
             if timeout is not None and time.monotonic() - started > timeout:
                 raise subprocess.TimeoutExpired(command, timeout)
+            if progress_timeout is not None and progress_position is not None:
+                position = progress_position()
+                if position > last_position:
+                    last_position = position
+                    last_progress_at = time.monotonic()
+                elif time.monotonic() - last_progress_at > progress_timeout:
+                    raise TimeoutError(f"媒体处理连续 {progress_timeout:g} 秒没有进展，已停止任务")
             try:
                 name, line = events.get(timeout=0.1)
             except Empty:

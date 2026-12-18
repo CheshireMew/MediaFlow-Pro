@@ -3,22 +3,27 @@ from __future__ import annotations
 from mediaflow.desktop.component_contexts import TimelineSubtitleProjectorContext
 from mediaflow.desktop.presenters.timeline_rows import audio_lane_projection, project_subtitle_placement_row
 from mediaflow.domain.enums import ClipMediaKind, TrackKind
-from mediaflow.domain.subtitles import SubtitleSegment
+from mediaflow.domain.exports import SubtitleStyle
+from mediaflow.domain.subtitles import SubtitleCue, SubtitleSegment, active_subtitle_intervals
 
 from .base import Projector
 
 
 class TimelineSubtitleProjector(Projector[TimelineSubtitleProjectorContext]):
     def refresh_preview_subtitles(self) -> None:
-        self._context.state.presentation.preview_subtitles = []
         self._context.state.presentation.preview_subtitles_by_track = {}
+        self._context.state.presentation.preview_subtitle_styles = {}
+        self._context.state.presentation.preview_subtitle_intervals = {}
         if not self._context.state.binding.current or not self._context.state.binding.active_sequence_id:
             self._context.models.subtitle_placements.set_items([])
             return
         state = self._context.state.binding.require_current().load_timeline(
             self._context.state.binding.active_sequence_id
         )
-        tracks = [track for track in state.tracks if track.kind == TrackKind.SUBTITLE and track.enabled]
+        tracks = state.effective_tracks(TrackKind.SUBTITLE)
+        self._context.state.presentation.preview_subtitle_styles = {
+            track.id: (track.subtitle_style or SubtitleStyle()).model_dump(mode="json") for track in tracks
+        }
         if not tracks:
             self._context.models.subtitle_placements.set_items([])
             return
@@ -38,7 +43,7 @@ class TimelineSubtitleProjector(Projector[TimelineSubtitleProjectorContext]):
             for placement in self._context.state.binding.require_current().list_subtitle_placements(track.id):
                 segment = segments.get(placement.segment_id)
                 if segment:
-                    text = placement.text_override or segment.text
+                    text = placement.text_override if placement.text_override is not None else segment.text
                     placement_rows.append(
                         project_subtitle_placement_row(
                             placement,
@@ -47,15 +52,11 @@ class TimelineSubtitleProjector(Projector[TimelineSubtitleProjectorContext]):
                             default_audio_position=default_audio_position,
                         )
                     )
-                    if track.id == tracks[0].id:
-                        self._context.state.presentation.preview_subtitles.append(
-                            (placement.start_frame, placement.end_frame, text)
-                        )
                     track_subtitles.append((placement.start_frame, placement.end_frame, text))
             track_subtitles.sort(key=lambda item: (item[0], item[1]))
             self._context.state.presentation.preview_subtitles_by_track[track.id] = track_subtitles
-        self._context.state.presentation.preview_subtitles.sort(key=lambda item: (item[0], item[1]))
         self._context.models.subtitle_placements.set_items(placement_rows)
+        self._rebuild_interval_index()
         placement_ids = {item["placementId"] for item in placement_rows}
         if self._context.state.selection.subtitle_placement_id not in placement_ids:
             self._context.state.selection.subtitle_placement_id = ""
@@ -75,16 +76,16 @@ class TimelineSubtitleProjector(Projector[TimelineSubtitleProjectorContext]):
             self.refresh_preview_subtitles()
             return
         track_rows = self._context.models.tracks.snapshot()
-        enabled_track_ids = [
-            str(track["trackId"])
-            for track in track_rows
-            if track["kind"] == TrackKind.SUBTITLE.value and bool(track["enabled"])
-        ]
+        enabled_tracks = [track for track in track_rows
+                          if track["kind"] == TrackKind.SUBTITLE.value and bool(track["enabled"])]
+        solo_tracks = [track for track in enabled_tracks if bool(track["solo"])]
+        enabled_track_ids = [str(track["trackId"]) for track in (solo_tracks or enabled_tracks)]
         enabled_track_id_set = set(enabled_track_ids)
         if not enabled_track_ids:
             self._context.models.subtitle_placements.set_items([])
-            self._context.state.presentation.preview_subtitles = []
             self._context.state.presentation.preview_subtitles_by_track = {}
+            self._context.state.presentation.preview_subtitle_styles = {}
+            self._context.state.presentation.preview_subtitle_intervals = {}
             return
 
         segment_by_id = {segment.id: segment for segment in segments}
@@ -171,4 +172,13 @@ class TimelineSubtitleProjector(Projector[TimelineSubtitleProjectorContext]):
         for values in by_track.values():
             values.sort(key=lambda item: (item[0], item[1]))
         self._context.state.presentation.preview_subtitles_by_track = by_track
-        self._context.state.presentation.preview_subtitles = list(by_track[enabled_track_ids[0]])
+        self._rebuild_interval_index()
+
+    def _rebuild_interval_index(self) -> None:
+        presentation = self._context.state.presentation
+        presentation.preview_subtitle_intervals = {
+            track_id: list(active_subtitle_intervals(
+                [SubtitleCue(start, end, text) for start, end, text in cues],
+                0, max((end for _, end, _ in cues), default=0),
+            )) for track_id, cues in presentation.preview_subtitles_by_track.items()
+        }

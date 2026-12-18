@@ -10,11 +10,7 @@ def built_in_subtitle_style_presets() -> list[dict]:
         (
             "classic-white",
             QCoreApplication.translate("SubtitleStyleCatalog", "经典白字"),
-            SubtitleStyle(
-                font_family="Arial",
-                bold=False,
-                background_opacity=0.5,
-            ),
+            SubtitleStyle(),
         ),
         (
             "yellow-bold",

@@ -51,15 +51,20 @@ ColumnLayout {
     }
 
     function restore(value) {
-        const policy = value.encoder_policy || root.format.encoderPolicy || {mode: "software"}
-        root.restoredEncoderPolicy = policy
+        root.restoredEncoderPolicy = value.encoder_policy || null
+        root.restoreEncoderSelection()
+        technical.restore(value)
+        subtitles.restore(value)
+        watermark.restore(value)
+    }
+
+    function restoreEncoderSelection() {
+        const policy = root.restoredEncoderPolicy || (root.format ? root.format.encoderPolicy : null)
+            || {mode: "software"}
         const policyValue = root.encoderPolicyValue(policy)
         const encoderIndex = encoderField.indexOfValue(policyValue)
         if (encoderField.count > 0)
             encoderField.currentIndex = encoderIndex >= 0 ? encoderIndex : 0
-        technical.restore(value)
-        subtitles.restore(value)
-        watermark.restore(value)
     }
 
     function selectedEncoderPolicy() {
@@ -75,8 +80,10 @@ ColumnLayout {
 
     function selectSoftwareEncoder() {
         const index = encoderField.indexOfValue("software")
-        if (index >= 0)
+        if (index >= 0) {
+            root.restoredEncoderPolicy = {mode: "software", vendor: "auto"}
             encoderField.currentIndex = index
+        }
     }
 
     function exportOptions() {
@@ -92,9 +99,9 @@ ColumnLayout {
             gopFrames: technicalOptions.gopFrames,
             audioCodec: technicalOptions.audioCodec,
             audioBitrate: technicalOptions.audioBitrate,
-            burnSubtitleTrackId: root.format.value === "audio"
-                ? "" : subtitleOptions.burnSubtitleTrackId,
-            subtitleStyle: subtitleOptions.subtitleStyle,
+            videoProcessing: technicalOptions.videoProcessing,
+            qualityCheckProfile: technicalOptions.qualityCheckProfile,
+            subtitleBurnIn: root.format.value === "audio" ? [] : subtitleOptions.subtitleBurnIn,
             watermark: root.format.value === "audio" ? {enabled: false} : watermark.exportValue(),
             advanced: technicalOptions.advanced
         }
@@ -145,10 +152,8 @@ ColumnLayout {
                 model: root.encoderModel()
                 textRole: "label"
                 valueRole: "value"
-                onCountChanged: {
-                    if (count > 0 && currentIndex < 0)
-                        currentIndex = 0
-                }
+                onModelChanged: Qt.callLater(root.restoreEncoderSelection)
+                onActivated: root.restoredEncoderPolicy = root.selectedEncoderPolicy()
             }
             Text {
                 Layout.fillWidth: true

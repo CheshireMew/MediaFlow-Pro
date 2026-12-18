@@ -7,8 +7,18 @@ ColumnLayout {
     id: root
 
     property bool videoEnabled: true
+    property var selectedTracks: []
+    property var trackOverrides: ({})
+    property string styleTrackId: ""
+    readonly property var trackOptions: mediaflow.exportController.subtitleTrackOptions
+    readonly property var selectedOptions: trackOptions.filter(function(item) {
+        return root.selectedTracks.indexOf(String(item.value)) >= 0
+    })
     readonly property bool modalOpen: removeStyleDialog.opened
     property var builtInPresets: mediaflow.settingsController.builtInSubtitleStylePresets
+    readonly property var defaultStyle: root.builtInPresets.find(function(preset) {
+        return preset.id === "classic-white"
+    }).style
     property var presetOptions: {
         const values = root.builtInPresets.slice()
         const custom = mediaflow.settingsController.settingsData.subtitleStylePresets || []
@@ -56,11 +66,45 @@ ColumnLayout {
         }
     }
 
+    function captureStyle() {
+        if (!root.styleTrackId.length)
+            return
+        const next = Object.assign({}, root.trackOverrides)
+        if (styleOverride.checked)
+            next[root.styleTrackId] = root.currentStyle()
+        else
+            delete next[root.styleTrackId]
+        root.trackOverrides = next
+    }
+
+    function selectStyleTrack(trackId) {
+        root.captureStyle()
+        root.styleTrackId = String(trackId || "")
+        const item = root.trackOptions.find(function(option) {
+            return String(option.value) === root.styleTrackId
+        })
+        styleOverride.checked = Boolean(root.trackOverrides[root.styleTrackId])
+        root.applyStyle(root.trackOverrides[root.styleTrackId] || (item ? item.style : root.defaultStyle))
+        const index = styleTrack.indexOfValue(root.styleTrackId)
+        if (index >= 0)
+            styleTrack.currentIndex = index
+    }
+
+    function setTrackSelected(trackId, selected) {
+        root.captureStyle()
+        const next = root.selectedTracks.filter(function(id) { return id !== trackId })
+        if (selected)
+            next.push(trackId)
+        root.selectedTracks = next
+        if (next.indexOf(root.styleTrackId) < 0)
+            root.selectStyleTrack(next.length ? next[0] : "")
+    }
+
     function exportOptions() {
-        return {
-            burnSubtitleTrackId: String(burnSubtitle.currentValue),
-            subtitleStyle: root.currentStyle()
-        }
+        root.captureStyle()
+        return {subtitleBurnIn: root.selectedTracks.map(function(trackId) {
+            return {track_id: trackId, style: root.trackOverrides[trackId] || null}
+        })}
     }
 
     function fontAvailable(fontFamily) {
@@ -73,52 +117,87 @@ ColumnLayout {
     }
 
     function applyStyle(style) {
-        subtitleFont.text = style.font_family || "Microsoft YaHei UI"
-        subtitleFontSize.value = Number(style.font_size ?? 24)
-        subtitleColor.text = style.font_color || "#FFFFFF"
-        subtitleBold.checked = Boolean(style.bold ?? false)
-        subtitleItalic.checked = Boolean(style.italic ?? false)
-        subtitleOutlineSize.value = Number(style.outline_size ?? 2)
-        subtitleShadowSize.value = Number(style.shadow_size ?? 0)
-        subtitleOutlineColor.text = style.outline_color || "#000000"
-        subtitleBackground.checked = Boolean(style.background_enabled ?? false)
-        subtitleBackgroundColor.text = style.background_color || "#000000"
-        subtitleBackgroundOpacity.value = Math.round(Number(style.background_opacity ?? 0.5) * 100)
-        subtitleBackgroundPadding.value = Number(style.background_padding ?? 5)
-    }
-
-    function restore(value) {
-        const subtitleIndex = burnSubtitle.indexOfValue(value.burn_subtitle_track_id || "")
-        if (subtitleIndex >= 0)
-            burnSubtitle.currentIndex = subtitleIndex
-        const style = value.subtitle_style || {}
-        root.applyStyle(style)
-        subtitleBold.checked = Boolean(style.bold ?? true)
-        subtitleBackgroundOpacity.value = Math.round(Number(style.background_opacity ?? 0) * 100)
-        subtitlePositionX.value = Math.round(Number(style.position_x ?? 0.5) * 100)
-        subtitlePositionY.value = Math.round(Number(style.position_y ?? 0.88) * 100)
-        const alignmentIndex = subtitleAlignment.indexOfValue(style.alignment || "center")
+        style = Object.assign({}, root.defaultStyle, style || {})
+        subtitleFont.text = style.font_family
+        subtitleFontSize.value = Number(style.font_size)
+        subtitleColor.text = style.font_color
+        subtitleBold.checked = Boolean(style.bold)
+        subtitleItalic.checked = Boolean(style.italic)
+        subtitleOutlineSize.value = Number(style.outline_size)
+        subtitleShadowSize.value = Number(style.shadow_size)
+        subtitleOutlineColor.text = style.outline_color
+        subtitleBackground.checked = Boolean(style.background_enabled)
+        subtitleBackgroundColor.text = style.background_color
+        subtitleBackgroundOpacity.value = Math.round(Number(style.background_opacity) * 100)
+        subtitleBackgroundPadding.value = Number(style.background_padding)
+        subtitlePositionX.value = Math.round(Number(style.position_x) * 100)
+        subtitlePositionY.value = Math.round(Number(style.position_y) * 100)
+        const alignmentIndex = subtitleAlignment.indexOfValue(style.alignment)
         if (alignmentIndex >= 0)
             subtitleAlignment.currentIndex = alignmentIndex
         const multilineIndex = subtitleMultilineAlignment.indexOfValue(
-            style.multiline_alignment || "center")
+            style.multiline_alignment)
         if (multilineIndex >= 0)
             subtitleMultilineAlignment.currentIndex = multilineIndex
     }
 
+    function restore(value) {
+        root.styleTrackId = ""
+        const selections = value.subtitle_burn_in || []
+        const overrides = ({})
+        selections.forEach(function(item) {
+            if (item.style)
+                overrides[String(item.track_id)] = item.style
+        })
+        root.trackOverrides = overrides
+        root.selectedTracks = selections.map(function(item) { return String(item.track_id) })
+        root.selectStyleTrack(root.selectedTracks.length ? root.selectedTracks[0] : "")
+    }
+
     Text {
-        text: qsTr("烧录字幕（其余启用轨道仍导出 SRT）")
-        color: Theme.textMuted
-        font.pixelSize: Theme.fontSizeCaption
+        text: qsTr("烧录字幕")
+        color: Theme.text
+        font.pixelSize: Theme.fontSizeBody
+        font.weight: Font.DemiBold
+    }
+    Repeater {
+        model: root.trackOptions
+        delegate: AppCheckBox {
+            required property var modelData
+            objectName: "exportBurnSubtitleTrack-" + String(modelData.value)
+            text: modelData.label + (modelData.available ? "" : qsTr("（已隐藏或未独奏）"))
+            checked: root.selectedTracks.indexOf(String(modelData.value)) >= 0
+            enabled: Boolean(modelData.available) || checked
+            onClicked: root.setTrackSelected(String(modelData.value), checked)
+        }
     }
     AppComboBox {
-        id: burnSubtitle
-        objectName: "exportBurnSubtitleTrack"
+        id: styleTrack
+        objectName: "exportSubtitleStyleTrack"
         Layout.fillWidth: true
-        model: mediaflow.exportController.subtitleTrackOptions
+        model: root.selectedOptions
         textRole: "label"
         valueRole: "value"
+        onActivated: root.selectStyleTrack(String(currentValue))
     }
+    AppCheckBox {
+        id: styleOverride
+        objectName: "exportSubtitleStyleOverride"
+        text: qsTr("为该轨单独设置导出样式")
+        enabled: root.styleTrackId.length > 0
+        onClicked: {
+            root.captureStyle()
+            if (!checked) {
+                const item = root.trackOptions.find(function(option) {
+                    return String(option.value) === root.styleTrackId
+                })
+                root.applyStyle(item ? item.style : root.defaultStyle)
+            }
+        }
+    }
+    ColumnLayout {
+        Layout.fillWidth: true
+        enabled: root.styleTrackId.length > 0 && styleOverride.checked
     Text {
         text: qsTr("字幕样式")
         color: Theme.text
@@ -168,7 +247,7 @@ ColumnLayout {
             id: subtitleFont
             objectName: "exportSubtitleFont"
             Layout.fillWidth: true
-            text: "Microsoft YaHei UI"
+            text: root.defaultStyle.font_family
             placeholderText: qsTr("字体名称")
         }
         AppComboBox {
@@ -191,11 +270,11 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         Text { text: qsTr("字号"); color: Theme.textMuted; font.pixelSize: Theme.fontSizeCaption }
-        AppSpinBox { id: subtitleFontSize; objectName: "exportSubtitleFontSize"; Layout.fillWidth: true; from: 8; to: 240; value: 24; editable: true }
+        AppSpinBox { id: subtitleFontSize; objectName: "exportSubtitleFontSize"; Layout.fillWidth: true; from: 8; to: 240; value: root.defaultStyle.font_size; editable: true }
         Text { text: qsTr("描边"); color: Theme.textMuted; font.pixelSize: Theme.fontSizeCaption }
-        AppSpinBox { id: subtitleOutlineSize; Layout.fillWidth: true; from: 0; to: 30; value: 2; editable: true }
+        AppSpinBox { id: subtitleOutlineSize; Layout.fillWidth: true; from: 0; to: 30; value: root.defaultStyle.outline_size; editable: true }
         Text { text: qsTr("阴影"); color: Theme.textMuted; font.pixelSize: Theme.fontSizeCaption }
-        AppSpinBox { id: subtitleShadowSize; Layout.fillWidth: true; from: 0; to: 30; value: 0; editable: true }
+        AppSpinBox { id: subtitleShadowSize; Layout.fillWidth: true; from: 0; to: 30; value: root.defaultStyle.shadow_size; editable: true }
     }
     RowLayout {
         Layout.fillWidth: true
@@ -204,7 +283,7 @@ ColumnLayout {
     }
     RowLayout {
         Layout.fillWidth: true
-        AppCheckBox { id: subtitleBold; text: qsTr("粗体"); checked: true }
+        AppCheckBox { id: subtitleBold; text: qsTr("粗体"); checked: root.defaultStyle.bold }
         AppCheckBox { id: subtitleItalic; text: qsTr("斜体") }
         AppCheckBox { id: subtitleBackground; text: qsTr("字幕底色") }
     }
@@ -222,9 +301,10 @@ ColumnLayout {
         Text { text: "X%"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeCaption }
         AppSpinBox { id: subtitlePositionX; Layout.fillWidth: true; from: 0; to: 100; value: 50; editable: true }
         Text { text: "Y%"; color: Theme.textMuted; font.pixelSize: Theme.fontSizeCaption }
-        AppSpinBox { id: subtitlePositionY; Layout.fillWidth: true; from: 0; to: 100; value: 88; editable: true }
+        AppSpinBox { id: subtitlePositionY; Layout.fillWidth: true; from: 0; to: 100; value: Math.round(root.defaultStyle.position_y * 100); editable: true }
         AppComboBox {
             id: subtitleAlignment
+            currentIndex: ["left", "center", "right"].indexOf(root.defaultStyle.alignment)
             Layout.fillWidth: true
             textRole: "label"
             valueRole: "value"
@@ -244,7 +324,8 @@ ColumnLayout {
                 {label: qsTr("多行居中对齐"), value: "center"},
                 {label: qsTr("多行底部对齐"), value: "bottom"}
             ]
-            currentIndex: 1
+            currentIndex: ["top", "center", "bottom"].indexOf(root.defaultStyle.multiline_alignment)
         }
+    }
     }
 }

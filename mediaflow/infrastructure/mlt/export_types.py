@@ -20,6 +20,9 @@ class ExportResult:
     hardware_fallback_reason: str | None = None
     hardware_failure_details: str | None = None
     archived_failed_outputs: tuple[Path, ...] = ()
+    processing_backend: str = "cpu"
+    processing_fallback_reason: str | None = None
+    subtitle_renderer: str | None = None
 
     @property
     def hardware_fallback_used(self) -> bool:
@@ -44,6 +47,8 @@ class MltExportRequest:
 
 class RuntimeExportPreset(ExportPreset):
     video_codec: str | None
+    processing_backend: str = "cpu"
+    processing_fallback_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

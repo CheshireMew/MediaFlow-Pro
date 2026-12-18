@@ -18,6 +18,7 @@ Rectangle {
     property string sourceAssetId: ""
     property bool restoringMonitor: false
     property int restoreFrame: 0
+    property int subtitleRevision: 0
     readonly property bool compactSourceActions: width < 620
     readonly property var sourceMonitor: mediaflow.mediaController.sourceMonitorData
     readonly property alias viewport: previewViewport
@@ -63,6 +64,22 @@ Rectangle {
     }
 
     onPreviewModeChanged: restoreMonitor()
+
+    Connections {
+        target: mediaflow.subtitleViewController
+        function onProjectStateChanged() {
+            root.subtitleRevision += 1;
+        }
+    }
+
+    function subtitleSpecsAtFrame(frame, revision) {
+        if (root.previewMode === "source")
+            return [];
+        return root.activeMode === "export"
+            ? mediaflow.subtitleViewController.subtitleRenderSpecsAtFrame(
+                frame, root.exportPreviewOptions.subtitleBurnIn || [])
+            : mediaflow.subtitleViewController.subtitleRenderSpecsAtFrame(frame);
+    }
 
     Connections {
         target: mediaflow.workspaceViewController
@@ -278,11 +295,7 @@ Rectangle {
                     && root.activeMode === "export"
                 transformInteractionEnabled: root.previewMode === "program"
                 exportPreviewOptions: root.exportPreviewOptions
-                subtitleText: root.previewMode === "source" ? ""
-                    : root.activeMode === "export"
-                    ? mediaflow.subtitleViewController.subtitleTextForTrackAtFrame(
-                        String(root.exportPreviewOptions.burnSubtitleTrackId || ""), position)
-                    : mediaflow.subtitleViewController.subtitleTextAtFrame(position)
+                subtitleRenderSpecs: root.subtitleSpecsAtFrame(position, root.subtitleRevision)
                 watermarkSource: root.previewMode === "program"
                     && root.activeMode === "export"
                     && root.exportPreviewOptions.watermark

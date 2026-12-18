@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 from mediaflow.domain.exports import ExportPreset
@@ -21,6 +22,8 @@ from mediaflow.infrastructure.output_reservation import (
 from mediaflow.infrastructure.process_observers import MeltProgressObserver
 from mediaflow.infrastructure.runtime_paths import RuntimePaths
 from mediaflow.infrastructure.subprocess_runner import (
+    background_creation_flags,
+    background_thread_count,
     run_cancellable_streaming,
 )
 
@@ -35,6 +38,7 @@ from .export_types import (
     MltExportRequest,
     RuntimeExportPreset,
 )
+from .gpu_processing import gpu_consumer_arguments, gpu_environment, gpu_processing_failure_reason
 
 
 class ExportAttemptError(RuntimeError):
@@ -122,6 +126,10 @@ class MltExportService:
             request_items,
             overwrite=overwrite,
         )
+        plans = tuple(
+            replace(plan, preset=self.planner.processing.resolve(request.state, plan.preset))
+            for request, plan in zip(request_items, plans, strict=True)
+        )
         with output_set_transaction(
             (destination for plan in plans for destination in plan.destinations),
             overwrite=overwrite,
@@ -142,6 +150,8 @@ class MltExportService:
                         plan.output,
                         progress=progress,
                         duration_frames=request.duration_frames,
+                        subtitle_frame_range=(plan.start_frame, plan.end_frame),
+                        check_cancelled=check_cancelled,
                     )
                 )
             for plan in plans:
@@ -261,6 +271,8 @@ class MltExportService:
         *,
         progress=None,
         duration_frames: int | None = None,
+        subtitle_frame_range: tuple[int, int] | None = None,
+        check_cancelled=None,
     ) -> Path:
         graph_key = hashlib.sha256(os.path.normcase(str(output)).encode("utf-8")).hexdigest()[:12]
         graph_path = (
@@ -275,10 +287,12 @@ class MltExportService:
             state,
             graph_path,
             use_proxies=False,
-            subtitle_track_id=preset.burn_subtitle_track_id,
-            subtitle_style=preset.subtitle_style,
+            subtitle_burn_in=preset.subtitle_burn_in,
             watermark=preset.watermark,
             duration_frames=duration_frames,
+            subtitle_frame_range=subtitle_frame_range,
+            gpu_processing=preset.processing_backend == "opengl-movit",
+            check_cancelled=check_cancelled,
         )
         return graph_path
 
@@ -316,6 +330,21 @@ class MltExportService:
             archived_outputs.extend(recovered_outputs)
             actual_codec = requested_codec
         except ExportAttemptError as failure:
+            processing_reason = gpu_processing_failure_reason(failure.diagnostic)
+            if (preset.processing_backend == "opengl-movit" and preset.video_processing == "auto"
+                    and processing_reason is not None):
+                cpu_preset = preset.model_copy(update={"processing_backend": "cpu",
+                    "processing_fallback_reason": processing_reason})
+                cpu_graph = self._compile_graph(state, cpu_preset, output, progress=progress,
+                    duration_frames=max(state.duration_frames, end_frame),
+                    subtitle_frame_range=(start_frame, end_frame), check_cancelled=check_cancelled)
+                recovered = self._stage_reserved(
+                    state, cpu_preset, output, graph_path=cpu_graph, output_set=output_set,
+                    subtitle_outputs=subtitle_outputs, start_frame=start_frame, end_frame=end_frame,
+                    progress=progress, check_cancelled=check_cancelled,
+                )
+                return replace(recovered, archived_failed_outputs=(
+                    failure.archived_outputs + recovered.archived_failed_outputs))
             reason = hardware_failure_reason(requested_codec, failure.diagnostic)
             fallback = software_encoder_for_format(preset.format)
             if (
@@ -375,6 +404,9 @@ class MltExportService:
             hardware_fallback_reason=hardware_fallback_reason,
             hardware_failure_details=hardware_failure_details,
             archived_failed_outputs=tuple(archived_outputs),
+            processing_backend=preset.processing_backend,
+            processing_fallback_reason=preset.processing_fallback_reason,
+            subtitle_renderer="libass" if preset.subtitle_burn_in else None,
         )
 
     def _render_with_process_recovery(
@@ -473,6 +505,15 @@ class MltExportService:
             attempt_label,
         )
         consumer = self.encoder.consumer_properties(state, preset)
+        # Negative real_time enables frame workers without dropping export frames.
+        # Consumer threads alone only controls the encoder, not frame processing.
+        consumer_arguments = (
+            gpu_consumer_arguments(attempt_output, consumer)
+            if preset.processing_backend == "opengl-movit" else [
+                f"avformat:{attempt_output}", *consumer, "terminate_on_pause=1",
+                f"real_time=-{background_thread_count()}",
+            ]
+        )
         command = [
             str(melt),
             "-progress2",
@@ -480,15 +521,15 @@ class MltExportService:
             f"in={start_frame}",
             f"out={end_frame - 1}",
             "-consumer",
-            f"avformat:{attempt_output}",
-            *consumer,
-            "terminate_on_pause=1",
-            "real_time=-1",
+            *consumer_arguments,
         ]
         mlt_root = self.paths.require_mlt_root()
-        environment = self.paths.mlt_environment()
+        environment = (
+            gpu_environment(self.paths) if preset.processing_backend == "opengl-movit"
+            else self.paths.mlt_environment()
+        )
         apply_bundled_font_environment(
-            preset.subtitle_style.font_family if preset.subtitle_style else None,
+            None,
             environment,
         )
         total_frames = end_frame - start_frame
@@ -512,11 +553,13 @@ class MltExportService:
                 env=environment,
                 encoding="utf-8",
                 errors="replace",
-                timeout=3600,
+                progress_timeout=300,
+                progress_position=lambda: observer.position,
                 check_cancelled=check_cancelled,
                 on_stdout_line=observer,
                 on_stderr_line=observer,
                 split_carriage_returns=True,
+                creationflags=background_creation_flags(),
             )
         except Exception:
             output_set.archive_staged(output)

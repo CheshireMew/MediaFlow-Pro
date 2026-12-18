@@ -4,6 +4,7 @@ from fractions import Fraction
 
 from pydantic import Field, computed_field, field_validator, model_validator
 
+from .edit_comparison import SequenceCutComparison
 from .enums import AssetKind, AssetOrigin, AssetStatus, ColorMode, SequenceKind
 from .exports import ExportPreset
 from .model_base import DomainModel, new_id, now_ms
@@ -183,6 +184,7 @@ class Sequence(DomainModel):
     export_preset: ExportPreset | None = None
     in_out: SequenceInOut | None = None
     archived: bool = False
+    cut_comparison: SequenceCutComparison | None = None
     position: int = 0
     timeline_revision: int = Field(default=0, ge=0)
     created_at: int = Field(default_factory=now_ms)

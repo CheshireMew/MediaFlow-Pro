@@ -10,6 +10,7 @@ from mediaflow.domain.exports import ExportPreset
 from mediaflow.domain.progress import OperationProgress
 from mediaflow.domain.project_records import ExportQualityCheck, ExportQualityReport
 from mediaflow.domain.storage_names import export_quality_directory
+from mediaflow.domain.subtitles import resolve_subtitle_burn_in
 from mediaflow.domain.timeline import TimelineState
 from mediaflow.file_digest import sha256_file
 from mediaflow.infrastructure.ffmpeg_runner import FfmpegRunner
@@ -35,12 +36,27 @@ class ExportQualityService:
         progress=None,
         check_cancelled=None,
     ) -> tuple[ExportQualityReport, Path]:
+        preset = preset.model_copy(update={"subtitle_burn_in": resolve_subtitle_burn_in(
+            state, preset.subtitle_burn_in,
+        )})
         output = result.output_path
         report_dir = export_quality_directory(self.project_dir, report_id)
         streams = result.probe.get("streams") or []
         video = next((item for item in streams if item.get("codec_type") == "video"), None)
         audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
         checks = [self._stream_check(preset, video, audio)]
+        if video is not None:
+            checks.append(ExportQualityCheck(
+                key="composition", label="画面合成",
+                status="warning" if result.processing_fallback_reason else "passed",
+                summary=(result.processing_fallback_reason or (
+                    "GPU 合成" if result.processing_backend == "opengl-movit" else "CPU 合成"
+                )),
+                details={"processing_backend": result.processing_backend,
+                         "subtitle_renderer": result.subtitle_renderer,
+                         "subtitle_tracks": [item.model_dump(mode="json") for item in preset.subtitle_burn_in],
+                         "reason": result.processing_fallback_reason},
+            ))
         if result.hardware_fallback_used:
             checks.append(
                 ExportQualityCheck(
@@ -80,14 +96,21 @@ class ExportQualityService:
             if video is not None:
                 checks.extend(
                     (
-                        self._event_check("black", "黑场", analysis_log, "black_start:"),
-                        self._event_check("freeze", "静帧", analysis_log, "freeze_start:"),
+                        self._event_check("black", "黑场", analysis_log, "black_start:",
+                                          duration_seconds=duration_seconds),
+                        self._event_check("freeze", "画面停留", analysis_log, "freeze_start:",
+                                          duration_seconds=duration_seconds,
+                                          warning_seconds=(30 if preset.quality_check_profile
+                                                           == "screen_recording" else 2)),
                     )
                 )
             if audio is not None:
                 checks.extend(
                     (
-                        self._event_check("silence", "长静音", analysis_log, "silence_start:"),
+                        self._event_check("silence", "静音", analysis_log, "silence_start:",
+                                          duration_seconds=duration_seconds,
+                                          warning_seconds=(5 if preset.quality_check_profile
+                                                           == "screen_recording" else 2)),
                         self._true_peak_check(analysis_log),
                     )
                 )
@@ -211,7 +234,7 @@ class ExportQualityService:
                 if progress
                 else None
             ),
-            timeout=1800,
+            progress_timeout=300,
             check_cancelled=check_cancelled,
         )
         log = "\n".join((completed.stdout, completed.stderr))
@@ -223,14 +246,41 @@ class ExportQualityService:
         label: str,
         log: str,
         marker: str,
+        *,
+        duration_seconds: float,
+        warning_seconds: float = 0.5,
     ) -> ExportQualityCheck:
-        values = [float(value) for value in re.findall(re.escape(marker) + r"\s*([0-9.]+)", log)]
+        prefix = marker.removesuffix("_start:")
+        intervals: list[dict[str, float]] = []
+        start = None
+        for event, value in re.findall(re.escape(prefix) + r"_(start|end):\s*([0-9.]+)", log):
+            position = min(duration_seconds, max(0.0, float(value)))
+            if event == "start":
+                start = position
+            elif start is not None:
+                intervals.append({"start_seconds": start, "end_seconds": max(start, position),
+                                  "duration_seconds": max(0.0, position - start)})
+                start = None
+        if start is not None:
+            intervals.append({"start_seconds": start, "end_seconds": duration_seconds,
+                              "duration_seconds": max(0.0, duration_seconds - start)})
+        relevant = [item for item in intervals if item["duration_seconds"] + 0.001 >= warning_seconds]
+        values = [item["start_seconds"] for item in relevant]
+        if relevant:
+            summary = f"有 {len(relevant)} 处{label}持续至少 {warning_seconds:g} 秒，需核对内容"
+            if key == "freeze":
+                summary += "；画面停留本身不代表播放卡死"
+        elif intervals:
+            summary = f"已记录 {len(intervals)} 处短时{label}，未达到复核阈值"
+        else:
+            summary = f"未检测到需要复核的{label}"
         return ExportQualityCheck(
             key=key,
             label=label,
             status="warning" if values else "passed",
-            summary=(f"检测到 {len(values)} 处{label}" if values else f"未检测到异常{label}"),
-            details={"starts_seconds": values},
+            summary=summary,
+            details={"starts_seconds": values, "observed_count": len(intervals),
+                     "review_threshold_seconds": warning_seconds, "intervals": intervals},
         )
 
     @staticmethod
@@ -260,12 +310,12 @@ class ExportQualityService:
     @staticmethod
     def _safe_area_check(preset: ExportPreset) -> ExportQualityCheck:
         warnings: list[str] = []
-        if preset.burn_subtitle_track_id:
-            style = preset.subtitle_style
+        for selection in preset.subtitle_burn_in:
+            style = selection.style
             if style is None:
                 raise ValueError("Burned subtitles require a subtitle style")
             if not 0.05 <= style.position_x <= 0.95 or not 0.05 <= style.position_y <= 0.95:
-                warnings.append("字幕锚点超出 5%–95% 安全区")
+                warnings.append(f"字幕轨 {selection.track_id} 的锚点超出 5%–95% 安全区")
         if (
             preset.watermark.enabled
             and preset.watermark.position_x is not None

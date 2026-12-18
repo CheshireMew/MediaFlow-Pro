@@ -4601,39 +4601,45 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
         assert export_default_path is not None and export_default_path.isVisible()
         assert export_default_path.property("text") == controllers.export.defaultExportDirectory
         assert export_as.property("text") == "另存为…"
-        burn_subtitle = workspace.findChild(QQuickItem, "exportBurnSubtitleTrack")
+        burn_subtitle = workspace.findChild(
+            QQuickItem, "exportBurnSubtitleTrack-" + subtitle_projection["trackId"]
+        )
         subtitle_color = workspace.findChild(QQuickItem, "exportSubtitleColor")
-        export_subtitle_preview = workspace.findChild(QQuickItem, "exportSubtitlePreview")
-        export_subtitle_text = workspace.findChild(QQuickItem, "exportSubtitlePreviewText")
+        style_override = workspace.findChild(QQuickItem, "exportSubtitleStyleOverride")
         assert all(
             item is not None
             for item in (
                 burn_subtitle,
                 subtitle_color,
-                export_subtitle_preview,
-                export_subtitle_text,
+                style_override,
             )
         )
         preview = workspace.findChild(QQuickItem, "previewPlayer")
         preview_viewport.seek(moved_projection["startFrame"] + 1)
         assert _process_until(lambda: preview.property("position") == moved_projection["startFrame"] + 1)
-        burn_subtitle.setProperty("currentIndex", 1)
+        if not burn_subtitle.property("checked"):
+            assert QMetaObject.invokeMethod(burn_subtitle, "click")
+        if not style_override.property("checked"):
+            assert QMetaObject.invokeMethod(style_override, "click")
         subtitle_color.setProperty("text", "#00FF00")
 
         def export_preview_matches_options() -> bool:
             options = workspace.property("exportPreviewOptions").toVariant()
+            export_subtitle_preview = workspace.findChild(
+                QQuickItem, "exportSubtitlePreview-" + subtitle_projection["trackId"]
+            )
             return (
-                options.get("burnSubtitleTrackId", "") == subtitle_projection["trackId"]
+                [item["track_id"] for item in options.get("subtitleBurnIn", [])] == [subtitle_projection["trackId"]]
+                and export_subtitle_preview is not None
                 and export_subtitle_preview.isVisible()
-                and export_subtitle_text.property("color").name() == "#00ff00"
+                and json.loads(export_subtitle_preview.property("styleJson")).get("font_color") == "#00FF00"
+                and str(export_subtitle_preview.property("source").toString()).startswith("image://libass/")
             )
 
         assert _process_until(export_preview_matches_options, timeout=3), {
             "options": workspace.property("exportPreviewOptions").toVariant(),
             "subtitleTrackOptions": controllers.export.subtitleTrackOptions,
-            "burnCurrentValue": burn_subtitle.property("currentValue"),
-            "previewVisible": export_subtitle_preview.isVisible(),
-            "previewText": export_subtitle_text.property("text"),
+            "burnChecked": burn_subtitle.property("checked"),
         }
         export_render = root.grabWindow()
         assert not export_render.isNull()

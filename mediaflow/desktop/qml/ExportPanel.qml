@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import "."
 import "components"
 
@@ -19,14 +20,31 @@ ColumnLayout {
         && exportSettings.selectedEncoderAvailable
     readonly property bool modalOpen: exportSettings.modalOpen
     signal previewConfigurationChanged(var options)
+    property bool presetReady: false
+    property string presetIdentity: ""
+    onPresetReadyChanged: if (presetReady) Qt.callLater(function () {
+        exportSettings.lastPreviewSignature = "";
+        exportSettings.publishPreviewOptions();
+    })
     spacing: 10
     function selectedFormat() {
         return exportTarget.selectedFormat
     }
     function restorePreset() {
         const value = mediaflow.exportController.exportPresetData
-        if (!value || !value.format)
+        const identity = mediaflow.workspaceViewController.projectPath + "/"
+            + mediaflow.workspaceViewController.activeSequenceId + "/" + JSON.stringify(value);
+        if (presetReady && presetIdentity === identity)
             return
+        presetReady = false;
+        presetIdentity = identity;
+        if (!value || !value.format) {
+            Qt.callLater(function() {
+                exportSettings.restore(value || {});
+                root.presetReady = true;
+            });
+            return;
+        }
         const advanced = value.advanced || {}
         for (var index = 0; index < root.formats.length; ++index) {
             const candidate = root.formats[index]
@@ -40,7 +58,21 @@ ColumnLayout {
             exportTarget.currentIndex = index
             break
         }
-        Qt.callLater(function() { exportSettings.restore(value) })
+        Qt.callLater(function() {
+            exportSettings.restore(value);
+            root.presetReady = true;
+        })
+    }
+
+    function savePreset() {
+        if (presetReady && root.selectedFormat())
+            mediaflow.exportController.rememberExportSettings(root.selectedFormat().value,
+                exportSettings.exportOptions());
+    }
+
+    Connections {
+        target: root.Window.window
+        function onClosing() { root.savePreset(); }
     }
 
     function refreshTask() {
@@ -147,6 +179,7 @@ ColumnLayout {
                 onOptionsChanged: function (options) {
                     root.previewOptions = options;
                     root.previewConfigurationChanged(options);
+                    root.savePreset();
                 }
             }
         }

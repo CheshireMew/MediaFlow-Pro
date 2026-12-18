@@ -11,6 +11,8 @@ from mediaflow.domain.timeline import Clip, Transition
 
 
 class MltGraph:
+    COMPILATION_VERSION = 8
+
     @staticmethod
     def source_path(
         repository: TimelineCompilationDocuments,

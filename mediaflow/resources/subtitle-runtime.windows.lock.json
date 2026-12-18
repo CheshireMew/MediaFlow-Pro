@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "target": "windows-x86_64",
+  "packages": [
+    {
+      "name": "libass", "version": "0.17.5-1",
+      "url": "https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-libass-0.17.5-1-any.pkg.tar.zst",
+      "sha256": "11966a8df12b99454ac552c587f58c4ea81bb040bad1cfdd219bf2f50f567f8d",
+      "library": "mingw64/bin/libass-9.dll",
+      "license_url": "https://raw.githubusercontent.com/libass/libass/0.17.5/COPYING",
+      "license_sha256": "f7e30699d02798351e7f839e3d3bfeb29ce65e44efa7735c225464c4fd7dfe9c"
+    },
+    {
+      "name": "fribidi", "version": "1.0.18-1",
+      "url": "https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-fribidi-1.0.18-1-any.pkg.tar.zst",
+      "sha256": "0855a60a2060e2d07d71531839fcd05ef75043c93b8feeede2087533c5bc9b64",
+      "library": "mingw64/bin/libfribidi-0.dll",
+      "license": "mingw64/share/licenses/fribidi/COPYING"
+    },
+    {
+      "name": "libunibreak", "version": "7.0-1",
+      "url": "https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-libunibreak-7.0-1-any.pkg.tar.zst",
+      "sha256": "ec35669473cad90472a97cdf60f0dc4292383c7dab7bad348ec22c45134c1bce",
+      "library": "mingw64/bin/libunibreak-7.dll",
+      "license": "mingw64/share/licenses/libunibreak/LICENCE"
+    }
+  ]
+}

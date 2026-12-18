@@ -228,15 +228,17 @@ class HighlightService:
         candidate_id: str,
         *,
         name: str | None = None,
+        track_mapping: dict[str, str] | None = None,
     ) -> Sequence:
         with self.repository.transaction():
-            return self._create_short_sequence(candidate_id, name=name)
+            return self._create_short_sequence(candidate_id, name=name, track_mapping=track_mapping)
 
     def _create_short_sequence(
         self,
         candidate_id: str,
         *,
         name: str | None = None,
+        track_mapping: dict[str, str] | None = None,
     ) -> Sequence:
         candidate = self._candidate(candidate_id)
         if candidate.sequence_id:
@@ -245,16 +247,20 @@ class HighlightService:
             except KeyError:
                 candidate = candidate.model_copy(update={"sequence_id": None})
             else:
-                self._sync_short_sequence(candidate)
+                self._sync_short_sequence(candidate, track_mapping=track_mapping)
                 return sequence
         source_sequence_id = self._source_sequence_id(candidate)
         if source_sequence_id:
-            sequence = SequenceService(self.repository).create_short_from_bounds(
+            service = SequenceService(self.repository)
+            prepared = service.prepare_short_from_bounds(
                 source_sequence_id,
                 candidate.start_frame,
                 candidate.end_frame,
                 name=name or candidate.title,
             )
+            sequence = service.commit_prepared_short(prepared)
+            if track_mapping is not None:
+                track_mapping.update(prepared.track_ids)
             candidate = candidate.model_copy(update={"sequence_id": sequence.id})
             self.repository.highlights.save_highlights([candidate])
             return sequence
@@ -286,18 +292,23 @@ class HighlightService:
         self.repository.highlights.save_highlights([candidate])
         return sequence
 
-    def _sync_short_sequence(self, candidate: HighlightCandidate) -> None:
+    def _sync_short_sequence(self, candidate: HighlightCandidate,
+                             track_mapping: dict[str, str] | None = None) -> None:
         if not candidate.sequence_id:
             return
         source_sequence_id = self._source_sequence_id(candidate)
         if source_sequence_id:
-            SequenceService(self.repository).sync_short_from_bounds(
+            service = SequenceService(self.repository)
+            prepared = service.prepare_short_from_bounds(
                 source_sequence_id,
-                candidate.sequence_id,
                 candidate.start_frame,
                 candidate.end_frame,
                 name=candidate.title,
+                destination_sequence=self.repository.sequences.get_sequence(candidate.sequence_id),
             )
+            service.commit_prepared_short(prepared)
+            if track_mapping is not None:
+                track_mapping.update(prepared.track_ids)
             return
         self._sync_sequence_clip(candidate)
 

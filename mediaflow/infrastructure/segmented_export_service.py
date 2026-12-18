@@ -16,8 +16,9 @@ from mediaflow.application.ports import (
 from mediaflow.application.timeline_clock import assets_in_timeline_clock
 from mediaflow.atomic_file import atomic_write_text, unique_temporary_sibling
 from mediaflow.domain.enums import AssetKind, ClipMediaKind, ExportFormat, TrackKind
-from mediaflow.domain.exports import ExportPreset, SubtitleStyle
+from mediaflow.domain.exports import ExportPreset
 from mediaflow.domain.progress import OperationProgress
+from mediaflow.domain.subtitles import resolve_subtitle_burn_in
 from mediaflow.domain.task_commands import SequenceBuildUnit
 from mediaflow.domain.timeline import TimelineState
 from mediaflow.file_digest import sha256_file
@@ -390,6 +391,9 @@ class SegmentedExportService:
             {item.hardware_fallback_reason for item in units if item.hardware_fallback_reason}
         )
         failure_details = [item.hardware_failure_details for item in units if item.hardware_failure_details]
+        processing_backends = {item.processing_backend for item in units}
+        processing_reasons = sorted({item.processing_fallback_reason for item in units
+                                     if item.processing_fallback_reason})
         requested_codec = units[0].requested_video_codec if units else None
         actual_codec = (
             next(iter(actual_codecs))
@@ -406,6 +410,10 @@ class SegmentedExportService:
                 end_frame=total_frames,
                 requested_video_codec=requested_codec,
                 actual_video_codec=actual_codec,
+                processing_backend=(next(iter(processing_backends))
+                                    if len(processing_backends) == 1 else "mixed"),
+                processing_fallback_reason="; ".join(processing_reasons) or None,
+                subtitle_renderer="libass" if any(item.subtitle_renderer for item in units) else None,
                 hardware_fallback_reason=("; ".join(fallback_reasons) if fallback_reasons else None),
                 hardware_failure_details=("\n\n".join(failure_details) if failure_details else None),
                 archived_failed_outputs=tuple(
@@ -451,6 +459,9 @@ class SegmentedExportService:
                 sha256=str(cached["output_sha256"]),
                 requested_video_codec=cached.get("requested_video_codec"),
                 actual_video_codec=cached.get("actual_video_codec"),
+                processing_backend=cached["processing_backend"],
+                processing_fallback_reason=cached.get("processing_fallback_reason"),
+                subtitle_renderer=cached.get("subtitle_renderer"),
                 hardware_fallback_reason=cached.get("hardware_fallback_reason"),
                 hardware_failure_details=cached.get("hardware_failure_details"),
                 archived_failed_outputs=tuple(
@@ -506,6 +517,9 @@ class SegmentedExportService:
                     sha256=str(cached["output_sha256"]),
                     requested_video_codec=render.requested_video_codec,
                     actual_video_codec=render.actual_video_codec,
+                    processing_backend=render.processing_backend,
+                    processing_fallback_reason=render.processing_fallback_reason,
+                    subtitle_renderer=render.subtitle_renderer,
                     hardware_fallback_reason=render.hardware_fallback_reason,
                     hardware_failure_details=render.hardware_failure_details,
                     archived_failed_outputs=render.archived_failed_outputs,
@@ -632,12 +646,12 @@ class SegmentedExportService:
             and clip.track_id in video_track_ids
         ]
         clip_ids = {clip.id for clip in selected_clips}
-        subtitle_track_id = preset.burn_subtitle_track_id
+        subtitle_track_ids = {item.track_id for item in preset.subtitle_burn_in}
         tracks = [
             track
             for track in state.tracks
             if track.id in {clip.track_id for clip in selected_clips}
-            or (subtitle_track_id is not None and track.id == subtitle_track_id)
+            or track.id in subtitle_track_ids
         ]
         return state.model_copy(
             update={
@@ -709,28 +723,27 @@ class SegmentedExportService:
         if preset.watermark is not None and preset.watermark.enabled and preset.watermark.asset_id:
             asset_ids.add(preset.watermark.asset_id)
         subtitles = []
-        subtitle_style = None
-        if preset.burn_subtitle_track_id:
+        if preset.subtitle_burn_in:
             segments = {
                 segment.id: segment
                 for document in self.documents.subtitles.list_subtitle_documents()
                 for segment in self.documents.subtitles.list_subtitle_segments(document.id)
             }
-            subtitles = [
+            for selection in resolve_subtitle_burn_in(state, preset.subtitle_burn_in):
+                assert selection.style is not None
+                placements = [
                 {
                     "placement": placement.model_dump(mode="json"),
                     "text": (placement.text_override or segments[placement.segment_id].text),
                 }
-                for placement in self.documents.subtitles.list_subtitle_placements(
-                    preset.burn_subtitle_track_id
-                )
+                for placement in self.documents.subtitles.list_subtitle_placements(selection.track_id)
                 if placement.start_frame < unit.end_frame and placement.end_frame > unit.start_frame
-            ]
-            if subtitles:
-                track = next(track for track in state.tracks if track.id == preset.burn_subtitle_track_id)
-                subtitle_style = (
-                    preset.subtitle_style or track.subtitle_style or SubtitleStyle()
-                ).model_dump(mode="json")
+                ]
+                if placements:
+                    subtitles.append({"track_id": selection.track_id, "placements": placements,
+                        "style": selection.style.model_dump(mode="json")})
+        visual_preset = self._preset_identity(preset)
+        visual_preset.pop("subtitle_burn_in", None)
         return self._hash_document(
             {
                 "protocol": BUILD_PROTOCOL_VERSION,
@@ -760,8 +773,7 @@ class SegmentedExportService:
                 },
                 "assets": [self._asset_identity(assets[asset_id]) for asset_id in sorted(asset_ids)],
                 "subtitles": subtitles,
-                "subtitle_style": subtitle_style,
-                "preset": self._preset_identity(preset),
+                "preset": visual_preset,
             }
         )
 
@@ -819,7 +831,7 @@ class SegmentedExportService:
                     for bus in buses
                     for effect in self.documents.audio.list_audio_effects(bus.id)
                 ],
-                "preset": self._preset_identity(preset),
+                "preset": self._preset_identity(preset.model_copy(update={"subtitle_burn_in": []})),
             }
         )
 
@@ -909,6 +921,9 @@ class SegmentedExportService:
             "bytes": output.stat().st_size,
             "requested_video_codec": (render.requested_video_codec if render is not None else None),
             "actual_video_codec": (render.actual_video_codec if render is not None else None),
+            "processing_backend": (render.processing_backend if render is not None else "cpu"),
+            "processing_fallback_reason": (render.processing_fallback_reason if render is not None else None),
+            "subtitle_renderer": (render.subtitle_renderer if render is not None else None),
             "hardware_fallback_reason": (render.hardware_fallback_reason if render is not None else None),
             "hardware_failure_details": (render.hardware_failure_details if render is not None else None),
             "archived_failed_outputs": (

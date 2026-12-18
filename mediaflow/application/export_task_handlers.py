@@ -15,11 +15,13 @@ from mediaflow.application.task_handler_support import ProjectTaskHandler
 from mediaflow.application.task_service import TaskCompletion, TaskContext
 from mediaflow.atomic_file import atomic_write_text
 from mediaflow.domain.enums import ExportFormat, TrackKind
+from mediaflow.domain.exports import SubtitleBurnIn
 from mediaflow.domain.project_records import ExportHistoryRecord
 from mediaflow.domain.storage_names import (
     OUTPUT_WORKSPACE_COMPONENT_RESERVE_UTF16_UNITS,
     safe_child_path,
 )
+from mediaflow.domain.subtitles import resolve_subtitle_burn_in
 from mediaflow.domain.task_commands import (
     BuildSequenceCommand,
     ExportFcpxmlCommand,
@@ -84,6 +86,9 @@ class ExportTaskHandlers(ProjectTaskHandler):
             state.sequence.profile.color_mode,
             state.sequence.profile.fps,
         )
+        preset = preset.model_copy(update={"subtitle_burn_in": resolve_subtitle_burn_in(
+            state, preset.subtitle_burn_in,
+        )})
         result = self.runtime.export_sequence(
             state,
             preset,
@@ -147,6 +152,9 @@ class ExportTaskHandlers(ProjectTaskHandler):
             state.sequence.profile.color_mode,
             state.sequence.profile.fps,
         )
+        preset = preset.model_copy(update={"subtitle_burn_in": resolve_subtitle_burn_in(
+            state, preset.subtitle_burn_in,
+        )})
         build = self.runtime.build_sequence(
             state,
             preset,
@@ -328,8 +336,9 @@ class ExportTaskHandlers(ProjectTaskHandler):
             ):
                 context.cancellation.raise_if_requested()
                 candidate = candidates[candidate_id]
+                track_mapping: dict[str, str] = {}
                 sequence = self.highlights.create_short_sequence(
-                    candidate.id
+                    candidate.id, track_mapping=track_mapping,
                 )
                 state = self.documents.timeline.load_timeline(
                     sequence.id
@@ -339,29 +348,18 @@ class ExportTaskHandlers(ProjectTaskHandler):
                     state.sequence.profile.color_mode,
                     state.sequence.profile.fps,
                 )
-                subtitle_track = next(
-                    (
-                        track
-                        for track in state.tracks
-                        if track.kind == TrackKind.SUBTITLE
-                        and self.documents.subtitles.list_subtitle_placements(
-                            track.id
-                        )
-                    ),
-                    None,
-                )
-                preset = preset.model_copy(
-                    update={
-                        "burn_subtitle_track_id": (
-                            subtitle_track.id
-                            if (
-                                subtitle_track
-                                and command.burn_subtitles
-                            )
-                            else None
-                        ),
-                    }
-                )
+                if not command.burn_subtitles:
+                    selections = []
+                elif preset.subtitle_burn_in:
+                    if any(item.track_id not in track_mapping for item in preset.subtitle_burn_in):
+                        raise ValueError("批量字幕设置必须引用候选源时间线中的字幕轨")
+                    selections = [item.model_copy(update={"track_id": track_mapping[item.track_id]})
+                                  for item in preset.subtitle_burn_in]
+                else:
+                    selections = [SubtitleBurnIn(track_id=track.id)
+                        for track in state.effective_tracks(TrackKind.SUBTITLE)
+                        if self.documents.subtitles.list_subtitle_placements(track.id)]
+                preset = preset.model_copy(update={"subtitle_burn_in": resolve_subtitle_burn_in(state, selections)})
                 prefix = f"{index:02d}-"
                 suffix = (
                     f"-{candidate.id[:8]}.{preset.preferred_extension}"
@@ -457,6 +455,9 @@ class ExportTaskHandlers(ProjectTaskHandler):
             ],
             requested_video_codec=result.requested_video_codec,
             actual_video_codec=result.actual_video_codec,
+            processing_backend=result.processing_backend,
+            processing_fallback_reason=result.processing_fallback_reason,
+            subtitle_renderer=result.subtitle_renderer,
             hardware_fallback_reason=result.hardware_fallback_reason,
             archived_failed_outputs=[
                 ArtifactReference.from_path(self.project_dir, path)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import NAMESPACE_URL, uuid5
 
 from mediaflow.application.ports import SequenceServiceDocuments
@@ -33,6 +33,7 @@ class PreparedShortSequence:
     audio_effects: tuple[AudioEffect, ...]
     subtitle_placements: tuple[SubtitlePlacement, ...]
     new_sequence: bool
+    track_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +128,7 @@ class SequenceCopyPlanner:
             audio_effects=audio.effects,
             subtitle_placements=placements,
             new_sequence=new_sequence,
+            track_ids=tracks.track_ids,
         )
 
     def _destination(

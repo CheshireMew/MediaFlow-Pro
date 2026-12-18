@@ -136,11 +136,13 @@ class PresentationState:
     preview_status: str = "empty"
     preview_error: str = ""
     hdr_preview_active: bool = False
-    preview_subtitles: list[tuple[int, int, str]] = field(default_factory=list)
     preview_subtitles_by_track: dict[
         str,
         list[tuple[int, int, str]],
     ] = field(default_factory=dict)
+    preview_subtitle_styles: dict[str, dict] = field(default_factory=dict)
+    preview_subtitle_intervals: dict[str, list[tuple[int, int, tuple[str, ...]]]] = field(
+        default_factory=dict)
     audio_metrics: dict = field(default_factory=dict)
     encoder_policy_options: list[dict] = field(default_factory=list)
     installed_asr_models: frozenset[str] = frozenset()

@@ -32,7 +32,7 @@ class ExportVariant:
             raise ValueError("HDR10 序列不能导出 H.264，请选择 HEVC、AV1 或 ProRes")
         advanced = {"profile": self.prores_profile} if self.prores_profile is not None else {}
         return ExportPreset(
-            name=f"{self.format.value.upper()} 高质量",
+            name=f"{self.format.value.upper()} 导出",
             format=self.format,
             container=self.container,
             encoder_policy=self.encoder_policy,
@@ -47,13 +47,16 @@ class ExportVariant:
 
 EXPORT_VARIANTS: tuple[ExportVariant, ...] = (
     ExportVariant(
-        "h264", ExportFormat.H264, "mp4", "mp4", VideoEncoderPolicy(), "aac", 18.0
+        "h264", ExportFormat.H264, "mp4", "mp4",
+        VideoEncoderPolicy(mode="prefer_hardware"), "aac", 20.0
     ),
     ExportVariant(
-        "hevc", ExportFormat.HEVC, "mp4", "mp4", VideoEncoderPolicy(), "aac", 20.0
+        "hevc", ExportFormat.HEVC, "mp4", "mp4",
+        VideoEncoderPolicy(mode="prefer_hardware"), "aac", 20.0
     ),
     ExportVariant(
-        "av1", ExportFormat.AV1, "mkv", "mkv", VideoEncoderPolicy(), "aac", 24.0, "8"
+        "av1", ExportFormat.AV1, "mkv", "mkv",
+        VideoEncoderPolicy(mode="prefer_hardware"), "aac", 24.0, "8"
     ),
     ExportVariant(
         "prores_proxy", ExportFormat.PRORES, "mov", "mov", VideoEncoderPolicy(), "aac", 0.0, prores_profile=0
