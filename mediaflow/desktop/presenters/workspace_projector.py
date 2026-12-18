@@ -4,11 +4,20 @@ from PySide6.QtCore import QUrl
 
 from mediaflow.application.presentation_models import RecentProjectSnapshot
 from mediaflow.desktop.component_contexts import WorkspaceProjectorContext
+from mediaflow.desktop.recent_project_watcher import RecentProjectWatcher
 
 from .base import Projector
 
 
 class WorkspaceProjector(Projector[WorkspaceProjectorContext]):
+    def __init__(self, context: WorkspaceProjectorContext):
+        super().__init__(context)
+        self._recent_watcher = RecentProjectWatcher(context.parent)
+        self._recent_watcher.changed.connect(self.refresh_recent_projects)
+
+    def stop_watching(self) -> None:
+        self._recent_watcher.stop()
+
     def refresh_runtime_tool_status(self, *, preserve_cuda: bool = True) -> None:
         self._context.state.requests.runtime_status_id += 1
         request_id = self._context.state.requests.runtime_status_id
@@ -55,9 +64,12 @@ class WorkspaceProjector(Projector[WorkspaceProjectorContext]):
         self._context.updates.commit(runtime_tools=True)
 
     def refresh_recent_projects(self) -> None:
+        if self._context.state.requests.shutting_down:
+            return
         self._context.state.requests.recent_id += 1
         request_id = self._context.state.requests.recent_id
         paths = list(self._context.state.desktop_settings.ui.recent_project_paths)
+        self._recent_watcher.watch(paths)
         self._context.submit_background(
             "recent_projects",
             request_id,

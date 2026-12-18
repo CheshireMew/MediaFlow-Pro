@@ -28,7 +28,7 @@ Item {
     function activeSequenceName() {
         for (let index = 0; index < mediaflow.workspaceViewController.sequencesModel.rowCount(); index++) {
             const sequence = mediaflow.workspaceViewController.sequencesModel.get(index);
-            if (sequence.sequenceId === mediaflow.workspaceViewController.activeSequenceId)
+            if (sequence.sequenceId === mediaflow.workspaceViewController.selectedSequenceId)
                 return root.sequenceDisplayName(
                     sequence.kind, sequence.name, sequence.displayName);
         }
@@ -64,7 +64,7 @@ Item {
                 width: Math.min(180, Math.max(86, implicitWidth))
                 text: root.sequenceDisplayName(kind, name, displayName)
                 checkable: true
-                checked: mediaflow.workspaceViewController.activeSequenceId === sequenceId
+                checked: mediaflow.workspaceViewController.selectedSequenceId === sequenceId
                 quiet: !checked
                 onClicked: mediaflow.workspaceSequenceController.selectSequence(sequenceId)
                 ToolTip.visible: hovered && implicitWidth > width

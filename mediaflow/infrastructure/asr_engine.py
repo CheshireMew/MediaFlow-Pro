@@ -29,6 +29,7 @@ from .audio_chunking import AudioChunkingService, AudioPreparationService
 from .cache_manager import CacheManager
 from .runtime_components import RuntimeComponentService
 from .runtime_paths import RuntimePaths
+from .subprocess_runner import background_creation_flags
 
 logger = logging.getLogger(__name__)
 LONG_AUDIO_SECONDS = 900.0
@@ -197,6 +198,10 @@ def _whisper_process_entry(
     batch_size: int,
 ) -> None:
     try:
+        if os.name == "nt":
+            import psutil
+
+            psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
         settings = AsrSettings.model_validate(settings_data)
 
         def report(value: OperationProgress) -> None:
@@ -564,7 +569,7 @@ class FasterWhisperCliEngine:
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
+            creationflags=background_creation_flags(),
         )
         lines: queue.Queue[str | None] = queue.Queue(maxsize=256)
         stop_reader = threading.Event()

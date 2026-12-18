@@ -1,7 +1,9 @@
+import ctypes
 import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -64,9 +66,71 @@ def _load_preview_qml(engine: QQmlApplicationEngine, source: bytes, url: QUrl) -
         engine.loadData(source, url)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows SDL audio device regression")
+def test_native_preview_outputs_continuous_pitch_correct_audio_after_speed_changes_and_seeks(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    paths = RuntimeContext.discover().paths
+    source = tmp_path / "chirp.mp4"
+    subprocess.run(
+        [
+            str(paths.ffmpeg), "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=25:d=30",
+            "-f", "lavfi", "-i", "aevalsrc=0.1*sin(2*PI*(220*t+5*t*t)):s=48000:d=30",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+            "-c:a", "aac", "-ac", "2", "-shortest", str(source),
+        ],
+        check=True, capture_output=True, timeout=45,
+    )
+    with ProjectRepository.create(
+        tmp_path / "Audio Project", "Audio Project",
+        profile=ProjectProfile(width=320, height=180, fps_numerator=25),
+    ) as repository:
+        asset = AssetService(repository, MediaProbe(paths)).import_external(source)
+        editor = TimelineEditor(repository, repository.projects.get_project().main_sequence_id)
+        track = editor.add_track(TrackKind.VIDEO)
+        editor.add_clip(
+            track_id=track.id, asset_id=asset.id, timeline_start=0, source_in=0, duration=750,
+        )
+        graph = tmp_path / "audio-test.mlt"
+        TimelineCompiler(repository, paths).write(editor.state, graph, native_preview=True)
+        # This captures the same SDL callback used by the physical audio device,
+        # including its volume, format conversion and stop/reopen lifecycle.
+        environment = os.environ.copy()
+        environment.update({
+            "QT_QPA_PLATFORM": "offscreen",
+            "SDL_AUDIODRIVER": "disk",
+            "SDL_DISKAUDIOFILE": "43",
+            "SDL_DISKAUDIODELAY": "43",
+        })
+        completed = subprocess.run(
+            [sys.executable, "-m", "tests.v2.native_audio_probe", str(graph), str(tmp_path)],
+            cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=65,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+    records = json.loads((tmp_path / "audio-probe.json").read_text(encoding="utf-8"))
+    assert len(records) == 11
+    for record in records:
+        # Ignore device initialization and the final draining callback.
+        assert record["sample_count"] > 24000, record
+        assert record["audible_fraction"] > 0.98, record
+        # The known chirp identifies the source time. Its frequency must track
+        # the video position at every rate, with pitch compensation enabled.
+        frequency = record["frequency"]
+        expected = 220 + 10 * (record["position"] / 25 - record["rate"] * 0.25)
+        assert abs(frequency - expected) < 20, (record, frequency, expected)
+        if record["name"].startswith("rate-"):
+            advance = record["position"] - record["start"]
+            expected_advance = 25 * record["rate"] * record["seconds"]
+            assert 0.7 * expected_advance < advance < 1.2 * expected_advance, record
+
+
 def test_native_qt_quick_item_decodes_real_mlt_frames_and_advances_clock(
     tmp_path: Path,
     native_qml_instances,
+    capfd,
 ) -> None:
     paths = RuntimeContext.discover().paths
     assert paths.melt is not None
@@ -141,6 +205,30 @@ ApplicationWindow {
         assert preview.property("errorString") == ""
         assert preview.property("duration") == 25
         assert time.monotonic() - open_started < 0.75
+
+        assert paths.mlt_root is not None
+        library_name = {
+            "windows": "avutil-*.dll", "linux": "libavutil.so*", "macos": "libavutil*.dylib",
+        }[paths.target.operating_system]
+        avutil = ctypes.CDLL(str(next(paths.mlt_root.glob(library_name))))
+        avutil.av_log.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
+        avutil.av_log.restype = None
+        capfd.readouterr()
+
+        def warn_from_decoder(index: int) -> None:
+            address = f"000000{index:010x}".encode()
+            # Real FFmpeg warnings can span several callback invocations.
+            avutil.av_log(None, 24, b"[h264 @ %s] diagnostic-warning", ctypes.c_char_p(address))
+            avutil.av_log(None, 24, b" has more detail\n")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(warn_from_decoder, range(40)))
+        avutil.av_log(None, 16, b"diagnostic-error code 17\n")
+        avutil.av_log(None, 16, b"diagnostic-error code 18\n")
+        output = capfd.readouterr().err
+        assert output.count("diagnostic-warning has more detail") == 1
+        assert output.count("diagnostic-error code 17") == 1
+        assert output.count("diagnostic-error code 18") == 1
 
         seek_started = time.monotonic()
         preview.seek(15)
@@ -285,6 +373,60 @@ ApplicationWindow {
             time.sleep(0.01)
         assert preview.property("position") == 12
         assert preview.property("playing") is False
+
+        def wait_for_transport(predicate) -> None:
+            timeout = time.monotonic() + 3
+            while not predicate() and time.monotonic() < timeout:
+                QCoreApplication.processEvents()
+                time.sleep(0.005)
+            assert predicate(), {
+                "position": preview.property("position"),
+                "playing": preview.property("playing"),
+                "error": preview.property("errorString"),
+            }
+
+        # Starting a new range during playback must restart the consumer once.
+        preview.seek(0)
+        preview.playRange(0, 25)
+        wait_for_transport(lambda: preview.property("playing") and preview.property("position") >= 2)
+        changes = []
+
+        def playing_changed() -> None:
+            changes.append(preview.property("playing"))
+
+        preview.playingChanged.connect(playing_changed)
+        preview.seek(12)
+        preview.playRange(0, 25)
+        wait_for_transport(lambda: preview.property("playing") and preview.property("position") >= 14)
+        preview.playingChanged.disconnect(playing_changed)
+        assert changes == [False, True]
+
+        # Seeking to the terminal frame stops there in either direction.
+        preview.seek(24)
+        wait_for_transport(lambda: preview.property("position") == 24 and not preview.property("playing"))
+        preview.setProperty("playbackRate", -1.0)
+        preview.seek(20)
+        preview.playRange(0, 25)
+        wait_for_transport(lambda: preview.property("playing") and preview.property("position") <= 18)
+        preview.seek(0)
+        wait_for_transport(lambda: preview.property("position") == 0 and not preview.property("playing"))
+        preview.setProperty("playbackRate", 1.0)
+
+        # A QML handler may synchronously request another seek while processing
+        # the first result; finishing delivery must preserve that newer request.
+        retargeted = False
+
+        def seek_again() -> None:
+            nonlocal retargeted
+            if preview.property("position") == 3 and not retargeted:
+                retargeted = True
+                preview.seek(17)
+
+        preview.positionChanged.connect(seek_again)
+        preview.seek(3)
+        wait_for_transport(lambda: preview.property("position") == 17)
+        preview.positionChanged.disconnect(seek_again)
+        assert retargeted
 
         preview.setProperty("source", str(short_graph))
         QCoreApplication.processEvents()
@@ -509,6 +651,21 @@ def test_native_preview_handles_silent_video_audio_only_and_still_image(
             )
             graphs.append((graph, duration, asset.kind))
 
+        many_cuts = editor.state.model_copy(update={"clips": [
+            Clip(
+                track_id=track_id, asset_id=asset.id, timeline_start=index * 5,
+                source_in=(index % 5) * 5, duration=5, media_kind=media_kind,
+            )
+            for index in range(96)
+            for asset, track_id, media_kind in (
+                (silent_asset, video_track.id, ClipMediaKind.VIDEO_ONLY),
+                (audio_asset, audio_track.id, ClipMediaKind.AUDIO_ONLY),
+            )
+        ]})
+        many_graph = repository.project_dir / "cache" / "mlt" / "many-cuts.mlt"
+        TimelineCompiler(repository, paths).write(many_cuts, many_graph, native_preview=True)
+        graphs.append((many_graph, 480, AssetKind.VIDEO))
+
         _app = QGuiApplication.instance() or QGuiApplication([])
         engine = QQmlApplicationEngine()
         engine.addImportPath(str(paths.native_qml))
@@ -539,6 +696,7 @@ ApplicationWindow {
         preview.setProperty("mltData", str(paths.mlt_data))
 
         for graph, duration, _kind in graphs:
+            opened = time.monotonic()
             preview.setProperty("source", str(graph))
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and preview.property("duration") != duration:
@@ -546,6 +704,8 @@ ApplicationWindow {
                 time.sleep(0.01)
             assert preview.property("errorString") == ""
             assert preview.property("duration") == duration
+            if graph == many_graph:
+                assert time.monotonic() - opened < 3.0
             start = duration // 2
             end = min(duration, start + 4)
             preview.seek(start)
@@ -559,6 +719,91 @@ ApplicationWindow {
             assert preview.property("position") == end - 1
             assert preview.property("playing") is False
 
+        preview.setProperty("source", "")
+
+
+def test_native_preview_uses_display_pixels_and_refreshes_resolution_without_reopening(
+    tmp_path: Path,
+    native_qml_instances,
+) -> None:
+    from PySide6.QtCore import QSize
+    from PySide6.QtQuick import QQuickWindow  # noqa: F401
+
+    paths = RuntimeContext.discover().paths
+    pattern = tmp_path / "fine-lines.ppm"
+    pattern.write_bytes(b"P6\n1280 720\n255\n" + (b"\x00\x00\x00\xff\xff\xff" * 640) * 720)
+    source = tmp_path / "fine-lines.mp4"
+    generated = subprocess.run([
+        str(paths.ffmpeg), "-v", "error", "-loop", "1", "-framerate", "25", "-i", str(pattern),
+        "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0",
+        "-pix_fmt", "yuv420p", str(source),
+    ], capture_output=True, text=True, timeout=30)
+    assert generated.returncode == 0, generated.stderr
+    with ProjectRepository.create(
+        tmp_path / "Resolution", "Resolution", ProjectProfile(width=1280, height=720, fps_numerator=25),
+    ) as repository:
+        asset = AssetService(repository, MediaProbe(paths)).import_external(source)
+        editor = TimelineEditor(repository, repository.projects.get_project().main_sequence_id)
+        track = editor.add_track(TrackKind.VIDEO)
+        editor.add_clip(track_id=track.id, asset_id=asset.id, timeline_start=0, source_in=0, duration=100)
+        graph = tmp_path / "resolution.mlt"
+        TimelineCompiler(repository, paths).write(editor.state, graph, native_preview=True)
+
+        engine = QQmlApplicationEngine()
+        engine.addImportPath(str(paths.native_qml))
+        _load_preview_qml(engine, b"""import QtQuick
+import QtQuick.Controls
+import MediaFlow.Native 1.0
+ApplicationWindow { visible: true; width: 640; height: 360; color: "black"
+    MltPreviewItem { objectName: "preview"; anchors.fill: parent }
+}""", QUrl())
+        window = engine.rootObjects()[0]
+        preview = window.findChild(QObject, "preview")
+        assert preview is not None
+        native_qml_instances.append((engine, window, preview))
+        ratio = window.devicePixelRatio()
+        window.resize(round(1280 / ratio), round(720 / ratio))
+        for name, value in (
+            ("runtimeRoot", paths.mlt_root), ("mltLibrary", paths.mlt_library),
+            ("mltRepository", paths.mlt_preview_repository), ("mltData", paths.mlt_data),
+        ):
+            preview.setProperty(name, str(value))
+        preview.setProperty("source", str(graph))
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not predicate():
+                QCoreApplication.processEvents()
+                time.sleep(0.005)
+            assert predicate(), preview.property("errorString")
+
+        wait_for(lambda: (
+            preview.property("duration") == 100 and preview.property("frameSize") == QSize(1280, 720)
+        ))
+        # One-pixel lines disappear when a 720p frame is first reduced to 360p.
+        image = window.grabWindow()
+        assert not image.isNull()
+        image.save(str(tmp_path / "native-resolution.png"))
+        luminance = [image.pixelColor(x, image.height() // 2).lightnessF() for x in range(100, 300)]
+        assert max(luminance) - min(luminance) > 0.8
+        preview.seek(17)
+        wait_for(lambda: preview.property("position") == 17)
+        durations = []
+        preview.durationChanged.connect(lambda: durations.append(preview.property("duration")))
+        window.resize(round(640 / ratio), round(360 / ratio))
+        wait_for(lambda: preview.property("frameSize") == QSize(640, 360))
+        assert preview.property("position") == 17
+        assert durations == []
+        window.resize(round(2560 / ratio), round(1440 / ratio))
+        wait_for(lambda: preview.property("frameSize") == QSize(1280, 720))
+        assert preview.property("position") == 17
+        preview.playRange(0, 100)
+        wait_for(lambda: preview.property("playing") and preview.property("position") >= 2)
+        window.resize(round(640 / ratio), round(360 / ratio))
+        wait_for(lambda: preview.property("frameSize") == QSize(640, 360) and preview.property("playing"))
+        before = int(preview.property("position"))
+        wait_for(lambda: int(preview.property("position")) > before)
+        assert durations == []
         preview.setProperty("source", "")
 
 

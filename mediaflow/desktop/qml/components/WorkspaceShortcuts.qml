@@ -52,8 +52,9 @@ Item {
     Shortcut {
         sequence: "Space"
         enabled: shortcuts.host.navigationShortcutsEnabled
+            && (shortcuts.preview.playbackReady || shortcuts.preview.playbackActive)
         autoRepeat: false
-        onActivated: shortcuts.preview.playing || shortcuts.preview.playbackRequested
+        onActivated: shortcuts.preview.playbackActive
             ? shortcuts.preview.pause() : shortcuts.host.playPreview()
     }
     Shortcut {
@@ -64,12 +65,8 @@ Item {
     Shortcut {
         sequence: "J"
         enabled: shortcuts.host.navigationShortcutsEnabled
-        onActivated: {
-            shortcuts.preview.playbackRate = shortcuts.preview.playing
-                    && shortcuts.preview.playbackRate < 0
-                ? Math.max(-4, shortcuts.preview.playbackRate * 2) : -1.0;
-            shortcuts.host.playReversePreview();
-        }
+            && (shortcuts.preview.playbackReady || shortcuts.preview.playbackActive)
+        onActivated: shortcuts.preview.shuttle(-1)
     }
     Shortcut {
         sequence: "K"
@@ -79,12 +76,8 @@ Item {
     Shortcut {
         sequence: "L"
         enabled: shortcuts.host.navigationShortcutsEnabled
-        onActivated: {
-            shortcuts.preview.playbackRate = shortcuts.preview.playing
-                    && shortcuts.preview.playbackRate > 0
-                ? Math.min(4, shortcuts.preview.playbackRate * 2) : 1.0;
-            shortcuts.host.playPreview();
-        }
+            && (shortcuts.preview.playbackReady || shortcuts.preview.playbackActive)
+        onActivated: shortcuts.preview.shuttle(1)
     }
     Shortcut {
         sequence: "S"
@@ -185,23 +178,23 @@ Item {
     }
     Shortcut {
         sequence: "Left"
-        enabled: shortcuts.host.navigationShortcutsEnabled
-        onActivated: shortcuts.preview.seek(shortcuts.preview.position - 1)
+        enabled: shortcuts.host.navigationShortcutsEnabled && shortcuts.preview.playbackReady
+        onActivated: shortcuts.preview.stepFrames(-1)
     }
     Shortcut {
         sequence: "Right"
-        enabled: shortcuts.host.navigationShortcutsEnabled
-        onActivated: shortcuts.preview.seek(shortcuts.preview.position + 1)
+        enabled: shortcuts.host.navigationShortcutsEnabled && shortcuts.preview.playbackReady
+        onActivated: shortcuts.preview.stepFrames(1)
     }
     Shortcut {
         sequence: "Home"
-        enabled: shortcuts.host.navigationShortcutsEnabled
+        enabled: shortcuts.host.navigationShortcutsEnabled && shortcuts.preview.playbackReady
         onActivated: shortcuts.preview.seek(0)
     }
     Shortcut {
         sequence: "End"
         enabled: shortcuts.host.navigationShortcutsEnabled
-            && shortcuts.preview.duration > 0
+            && shortcuts.preview.playbackReady
         onActivated: shortcuts.preview.seek(shortcuts.preview.duration - 1)
     }
     Shortcut {

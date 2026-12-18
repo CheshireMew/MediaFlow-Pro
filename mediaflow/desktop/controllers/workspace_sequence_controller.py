@@ -5,6 +5,7 @@ from typing import Any, cast
 
 from PySide6.QtCore import Property, Signal, Slot
 
+from mediaflow.desktop.presentation_edit_comparison import find_edit_comparison
 from mediaflow.desktop.session_state import TimelinePlacement
 from mediaflow.domain.enums import ColorMode
 from mediaflow.domain.project import ProjectProfile
@@ -18,6 +19,7 @@ class WorkspaceSequenceController(ControllerFacet[WorkspaceSequenceScope]):
     """Active-sequence selection, profile, preview, and placement commands."""
 
     variantPlanChanged = Signal()
+    comparisonSeekRequested = Signal(int)
 
     @Slot()
     def retryPreview(self) -> None:
@@ -62,6 +64,25 @@ class WorkspaceSequenceController(ControllerFacet[WorkspaceSequenceScope]):
         self._session.state.selection.clip_ids = []
         self._session.state.selection.compound_id = ""
         self._session.projectors.refresh_active_sequence()
+
+    @Slot(int)
+    @report_ui_errors
+    def toggleEditComparison(self, playhead_frame: int) -> None:
+        binding = self._session.state.binding
+        if not binding.current:
+            return
+        before = find_edit_comparison(binding.current, binding.active_sequence_id)
+        if before is None or before.cut_comparison is None:
+            return
+        comparison = before.cut_comparison
+        if binding.active_sequence_id == before.id:
+            sequence_id = comparison.edited_sequence_id
+            frame = comparison.edited_frame(playhead_frame)
+        else:
+            sequence_id = before.id
+            frame = comparison.original_frame(playhead_frame)
+        self.selectSequence(sequence_id)
+        self.comparisonSeekRequested.emit(frame)
 
     @Slot(str)
     @report_ui_errors

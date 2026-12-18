@@ -23,6 +23,7 @@ from mediaflow.domain.collaboration import (
     ProjectEditAction,
     ProjectEditCommand,
 )
+from mediaflow.domain.edit_comparison import CutFrameRange
 from mediaflow.domain.enums import AssetKind, AssetOrigin, TaskStatus
 from mediaflow.domain.highlights import HighlightCandidate
 from mediaflow.domain.project import Asset, ProjectProfile, Sequence
@@ -39,7 +40,7 @@ from mediaflow.domain.sequence_variants import (
     SequenceVariantSpec,
 )
 from mediaflow.domain.settings import ServiceSettings
-from mediaflow.domain.subtitles import SubtitlePlacement, SubtitleSegment
+from mediaflow.domain.subtitles import SubtitlePlacement, SubtitlePlacementReplacement, SubtitleSegment
 from mediaflow.domain.task_commands import CollectProjectAssetsCommand, TaskCommand
 from mediaflow.domain.tasks import ProjectCollectionTaskOutcome, Task
 from mediaflow.domain.transcript_edits import (
@@ -81,6 +82,100 @@ class EditorProjectMediaCommands:
             idempotency_key: str | None = None,
         ) -> Task: ...
         def wait_for_task(self, task_id: str, timeout: float | None = None) -> Task: ...
+
+    def apply_timeline_cuts(
+        self,
+        sequence_id: str,
+        ranges: list[CutFrameRange],
+    ) -> Sequence:
+        self._require_writable()
+        timeline = self.timeline(sequence_id)
+        existing = next((
+            item for item in reversed(self._repository.sequences.list_sequences())
+            if item.cut_comparison is not None and item.cut_comparison.edited_sequence_id == sequence_id
+        ), None)
+        if existing is not None:
+            comparison = existing.cut_comparison
+            assert comparison is not None
+            expected = comparison.source_duration_frames - sum(
+                item.end_frame - item.start_frame for item in comparison.excluded_ranges
+            )
+            if expected != timeline.state.duration_frames:
+                raise ValueError("剪前对照与当前序列时长不一致，不能直接叠加删减")
+            intervals = [(item.start_frame, item.end_frame) for item in ranges]
+            timeline.preview_ripple_delete_intervals(intervals)
+            updated = comparison.with_additional_cuts(ranges)
+            before_timeline = self.timeline(existing.id)
+            checkpoint = self._history.checkpoint()
+            try:
+                with self._repository.transaction():
+                    before_timeline.set_cut_comparison(updated)
+                    timeline.apply_ripple_delete_intervals(intervals, label="精简剪辑")
+                    self._history.squash_since(checkpoint, label="精简剪辑")
+            except BaseException:
+                self._history.restore(checkpoint)
+                self._reload_timelines()
+                raise
+            return self._repository.sequences.get_sequence(existing.id)
+        prepared = self._sequences.prepare_cut_comparison(timeline.state, ranges)
+        comparison = prepared.state.sequence.cut_comparison
+        assert comparison is not None
+        intervals = [(item.start_frame, item.end_frame) for item in comparison.excluded_ranges]
+        # Validate all tracks, transitions and locks before creating the comparison.
+        timeline.preview_ripple_delete_intervals(intervals)
+        checkpoint = self._history.checkpoint()
+        try:
+            with self._repository.transaction():
+                before = self._sequences.commit_prepared_short(prepared)
+                self._history.push(
+                    ProjectEditCommand(
+                        label="保留剪辑前内容",
+                        undo_actions=[ProjectEditAction(
+                            kind="sequence.archive-state",
+                            payload={"sequence_id": before.id, "archived": True},
+                        )],
+                        redo_actions=[ProjectEditAction(
+                            kind="sequence.archive-state",
+                            payload={"sequence_id": before.id, "archived": False},
+                        )],
+                    ),
+                    ProjectChangeSet(changes=[ProjectChange(
+                        path=f"/sequences/{before.id}", action="create",
+                        value=before.model_dump(mode="json", exclude_computed_fields=True),
+                    )]),
+                )
+                timeline.apply_ripple_delete_intervals(intervals, label="剪辑")
+                self._history.squash_since(checkpoint, label="剪辑")
+        except BaseException:
+            self._history.restore(checkpoint)
+            self._reload_timelines()
+            raise
+        return before
+
+    def apply_subtitle_cuts(self, sequence_id: str, ranges: list[CutFrameRange]) -> None:
+        """Apply an existing video cut plan to absolute timeline subtitles only."""
+        self._require_writable()
+        timeline = self.timeline(sequence_id)
+        checkpoint = self._history.checkpoint()
+        try:
+            with self._repository.transaction():
+                timeline.apply_subtitle_cuts([(item.start_frame, item.end_frame) for item in ranges])
+        except BaseException:
+            self._history.restore(checkpoint)
+            raise
+
+    def replace_subtitle_placements(
+        self, sequence_id: str, replacements: list[SubtitlePlacementReplacement],
+    ) -> list[SubtitlePlacement]:
+        self._require_writable()
+        timeline = self.timeline(sequence_id)
+        checkpoint = self._history.checkpoint()
+        try:
+            with self._repository.transaction():
+                return timeline.replace_subtitle_placements(replacements)
+        except BaseException:
+            self._history.restore(checkpoint)
+            raise
 
     def import_external_asset(
         self,

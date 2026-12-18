@@ -6,6 +6,7 @@ from mediaflow.domain.audio import AudioBus, AudioEffect
 from mediaflow.domain.sequence_audio import build_dialogue_transcription_plan, select_audible_sequence_audio
 from mediaflow.domain.settings import AsrSettings
 from mediaflow.domain.speech_review import SpeechReviewRules, review_transcript
+from mediaflow.domain.subtitles import SubtitlePlacementReplacement
 from mediaflow.domain.task_commands import TranscribeSequenceCommand
 from mediaflow.domain.timebase import reframe_interval
 from mediaflow.domain.transcript_edits import (
@@ -14,10 +15,30 @@ from mediaflow.domain.transcript_edits import (
 )
 
 
-def list_subtitles(context: OperationContext) -> dict:
-    documents = context.project.list_subtitle_documents(
-        sequence_id=context.sequence_id()
+def replace_subtitle_placements(context: OperationContext) -> dict:
+    placements = context.project.replace_subtitle_placements(
+        context.sequence_id(),
+        [SubtitlePlacementReplacement.model_validate(item) for item in context.required("replacements")],
     )
+    return {"placements": placements}
+
+
+def list_subtitles(context: OperationContext) -> dict:
+    sequence_id = context.sequence_id()
+    state = context.project.timeline(sequence_id).state
+    placements = [
+        item for track in state.tracks
+        for item in context.project.list_subtitle_placements(track.id)
+    ]
+    all_documents = context.project.list_subtitle_documents()
+    segments = {
+        item.id: item for document in all_documents
+        for item in context.project.list_subtitle_segments(document.id)
+    }
+    placed_documents = {segments[item.segment_id].document_id for item in placements}
+    documents = [
+        item for item in all_documents if item.sequence_id == sequence_id or item.id in placed_documents
+    ]
     return {
         "documents": [
             {
@@ -30,8 +51,26 @@ def list_subtitles(context: OperationContext) -> dict:
                 ),
             }
             for document in documents
-        ]
+        ],
+        "placements": [
+            {
+                **item.model_dump(mode="python", exclude_computed_fields=True),
+                "document_id": segments[item.segment_id].document_id,
+                "text": (
+                    item.text_override if item.text_override is not None else segments[item.segment_id].text
+                ),
+            }
+            for item in sorted(placements, key=lambda item: (item.start_frame, item.track_id, item.id))
+        ],
     }
+
+
+def apply_subtitle_cuts(context: OperationContext) -> dict:
+    from mediaflow.domain.edit_comparison import CutFrameRange
+
+    ranges = [CutFrameRange.model_validate(item) for item in context.required("ranges")]
+    context.project.apply_subtitle_cuts(context.sequence_id(), ranges)
+    return list_subtitles(context)
 
 
 def update_subtitle_segment(context: OperationContext) -> dict:

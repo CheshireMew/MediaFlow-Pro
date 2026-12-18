@@ -107,7 +107,9 @@ def export_preset_for_options(
     if isinstance(options.get("advanced"), dict):
         updates["advanced"] = options["advanced"]
     if isinstance(options.get("subtitleBurnIn"), list):
-        updates["subtitle_burn_in"] = [SubtitleBurnIn.model_validate(item) for item in options["subtitleBurnIn"]]
+        updates["subtitle_burn_in"] = [
+            SubtitleBurnIn.model_validate(item) for item in options["subtitleBurnIn"]
+        ]
     if isinstance(options.get("watermark"), dict):
         updates["watermark"] = WatermarkOverlay.model_validate(options["watermark"])
     return ExportPreset.model_validate({**preset.model_dump(mode="python"), **updates})

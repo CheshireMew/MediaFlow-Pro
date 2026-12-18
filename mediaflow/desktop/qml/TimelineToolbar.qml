@@ -51,6 +51,16 @@ Rectangle {
                 onEditProfileRequested: view.editProfileRequested()
             }
             AppButton {
+                objectName: "timelineEditComparisonButton"
+                visible: Boolean(mediaflow.workspaceViewController.editComparison.available)
+                text: mediaflow.workspaceViewController.editComparison.showingBefore
+                    ? qsTr("返回剪辑后") : qsTr("查看剪辑前")
+                checkable: true
+                checked: Boolean(mediaflow.workspaceViewController.editComparison.showingBefore)
+                compact: true
+                onClicked: mediaflow.workspaceSequenceController.toggleEditComparison(view.playheadFrame)
+            }
+            AppButton {
                 objectName: "timelineMultiSelectButton"
                 text: qsTr("多选")
                 compact: true
@@ -127,6 +137,17 @@ Rectangle {
                 onClicked: mediaflow.timelineClipController.deleteSelectedClips(false)
                 toolTipText: qsTr("删除所选片段并保留空隙（Delete）")
             }
+            AppIconButton {
+                objectName: "timelineAddMarkerButton"
+                iconName: "marker"
+                compact: true
+                flat: true
+                Accessible.name: qsTr("添加标记")
+                toolTipText: qsTr("在播放头处添加标记（M）")
+                enabled: view.canEdit
+                onClicked: mediaflow.timelineStructureController.addTimelineMarker(
+                    view.visiblePlayheadFrame)
+            }
             AppButton {
                 objectName: "timelineSnapButton"
                 text: qsTr("吸附")
@@ -185,7 +206,7 @@ Rectangle {
                         text: qsTr("添加标记")
                         enabled: view.canEdit
                         onTriggered: mediaflow.timelineStructureController.addTimelineMarker(
-                            view.playheadFrame)
+                            view.visiblePlayheadFrame)
                     }
                     AppMenuItem {
                         text: qsTr("设置入点")

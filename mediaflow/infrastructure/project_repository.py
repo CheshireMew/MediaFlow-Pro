@@ -71,6 +71,7 @@ class ProjectRepository:
         self.read_only = read_only
         self._write_lock = write_lock
         self._known_content_revision: int | None = None
+        self.schema_upgraded = False
         self._database = ProjectDatabaseSession(
             project_dir=self.project_dir,
             database_path=self.database_path,
@@ -262,7 +263,7 @@ class ProjectRepository:
                 read_only=read_only,
                 write_lock=lock,
             )
-            ProjectSchemaMigrator(
+            repository.schema_upgraded = ProjectSchemaMigrator(
                 repository,
                 chromium=migration_chromium,
             ).validate()

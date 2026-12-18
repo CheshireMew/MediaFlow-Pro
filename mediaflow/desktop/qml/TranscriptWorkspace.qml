@@ -9,6 +9,11 @@ ColumnLayout {
     objectName: "transcriptWorkspace"
     property int playheadFrame: 0
     property bool playbackActive: false
+    property bool preferencesReady: false
+    Component.onCompleted: {
+        transcriptTabs.currentIndex = mediaflow.workspaceSettingsController.panelViewPreferences().transcript_section;
+        preferencesReady = true;
+    }
     readonly property bool modalOpen: translationPanel.modalOpen
     signal importRequested
     signal seekRequested(int frame)
@@ -18,6 +23,8 @@ ColumnLayout {
     AppTabBar {
         id: transcriptTabs
         objectName: "transcriptWorkspaceTabs"
+        onCurrentIndexChanged: if (root.preferencesReady)
+            mediaflow.workspaceSettingsController.rememberPanelPreference("transcript_section", currentIndex)
         Layout.fillWidth: true
         AppTabButton { objectName: "transcriptSection_transcribe"; text: qsTr("转写") }
         AppTabButton { objectName: "transcriptSection_subtitle"; text: qsTr("字幕") }

@@ -19,7 +19,7 @@ AppDialog {
         {category: qsTr("播放与定位"), action: qsTr("反向播放 / 暂停 / 正向播放"), keys: "J / K / L"},
         {category: qsTr("播放与定位"), action: qsTr("上一帧 / 下一帧"), keys: "← / →"},
         {category: qsTr("播放与定位"), action: qsTr("跳到开头 / 结尾"), keys: "Home / End"},
-        {category: qsTr("播放与定位"), action: qsTr("切换全屏"), keys: "F11"},
+        {category: qsTr("播放与定位"), action: qsTr("切换界面全屏"), keys: "F11"},
         {category: qsTr("时间线编辑"), action: qsTr("分割所选片段"), keys: "Ctrl+K / Ctrl+B"},
         {category: qsTr("时间线编辑"), action: qsTr("复制所选片段"), keys: "Ctrl+D"},
         {category: qsTr("时间线编辑"), action: qsTr("删除 / 波纹删除"), keys: "Delete / Shift+Delete"},

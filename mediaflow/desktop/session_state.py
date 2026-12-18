@@ -155,7 +155,6 @@ class PresentationState:
             "recentArtifactCount": 0,
         }
     )
-    pending_preview_range: tuple[int, int] | None = None
     filmstrip_frames: dict[str, list[dict]] = field(default_factory=dict)
 
 
@@ -209,7 +208,6 @@ class ProjectInteractionSnapshot:
     pending_relink_path: str
     download_plan: DownloadPlan | None
     selected_download_entries: set[int]
-    pending_preview_range: tuple[int, int] | None
 
 
 @dataclass(slots=True)

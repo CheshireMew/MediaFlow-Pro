@@ -27,7 +27,12 @@ TextArea {
     }
 
     onSourceTextChanged: restoreSourceText()
-    onCollaborationPathChanged: Qt.callLater(restoreSourceText)
+    onCollaborationPathChanged: sourceRestoreTimer.restart()
+    Timer {
+        id: sourceRestoreTimer
+        interval: 0
+        onTriggered: control.restoreSourceText()
+    }
     Component.onCompleted: restoreSourceText()
     Connections {
         target: control

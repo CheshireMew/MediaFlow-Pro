@@ -1101,6 +1101,21 @@ def test_timeline_compiler_resolves_one_shared_asset_source_once(
 
         assert calls == [asset.id]
         assert document.source_paths == (source.resolve(),)
+        readers = ET.fromstring(document.xml).findall("producer")
+        assert readers
+        for reader in readers:
+            service = reader.find("property[@name='mlt_service']")
+            if service is not None and service.text == "avformat-novalidate":
+                assert reader.get("in") == "0"
+                assert int(reader.get("out")) + 1 == int(reader.find("property[@name='length']").text)
+        assert len(ET.fromstring(document.xml).findall(
+            "producer/property[@name='mlt_service'][.='avformat-novalidate']",
+        )) == 2
+        exported = TimelineCompiler(repository, RuntimeContext.discover().paths).compile(editor.state)
+        assert len(ET.fromstring(exported.xml).findall(
+            "producer/property[@name='mlt_service'][.='avformat-novalidate']",
+        )) == 2
+        assert exported.duration_frames == document.duration_frames == 20
 
 
 def test_visual_effect_stack_changes_real_exported_pixels(tmp_path: Path) -> None:
@@ -1506,7 +1521,15 @@ def test_export_task_persists_real_quality_report_history_and_proof_frames(
             return original_replace(source_path, destination)
 
         monkeypatch.setattr(Path, "replace", observe_output_publish)
-        preset = ExportPreset(name="QA export", format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec="aac", pixel_format="yuv420p", subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=None)])
+        preset = ExportPreset(
+            name="QA export",
+            format=ExportFormat.H264,
+            container="mp4",
+            encoder_policy={"mode": "software"},
+            audio_codec="aac",
+            pixel_format="yuv420p",
+            subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=None)],
+        )
         assert preset.subtitle_burn_in[0].style is None
         task = project.start_task(
             ExportSequenceCommand(
@@ -1824,11 +1847,24 @@ def test_selected_highlight_candidates_batch_export_to_separate_real_videos(
     project = EditorProject(repository, settings=ServiceSettings(), paths=paths)
     try:
         output_dir = tmp_path / "batch-exports"
-        configured_preset = ExportPreset(name="Configured batch preset", format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec="aac", pixel_format="yuv420p", subtitle_burn_in=[SubtitleBurnIn(track_id=source_subtitles.id, style=SubtitleStyle(
-                font_family="Arial",
-                font_color="#00FF00",
-                shadow_size=6,
-            ))])
+        configured_preset = ExportPreset(
+            name="Configured batch preset",
+            format=ExportFormat.H264,
+            container="mp4",
+            encoder_policy={"mode": "software"},
+            audio_codec="aac",
+            pixel_format="yuv420p",
+            subtitle_burn_in=[
+                SubtitleBurnIn(
+                    track_id=source_subtitles.id,
+                    style=SubtitleStyle(
+                        font_family="Arial",
+                        font_color="#00FF00",
+                        shadow_size=6,
+                    ),
+                )
+            ],
+        )
         task = project.start_task(
             ExportHighlightsCommand(
                 sequence_id=repository.projects.get_project().main_sequence_id,
@@ -2766,7 +2802,18 @@ def test_subtitle_placement_is_burned_and_exported_as_external_srt(tmp_path: Pat
         repository.subtitles.create_subtitle_document(document, [segment, second])
         repository.subtitles.place_subtitle_document(document.id, subtitle_track.id)
         state = editor.state
-        preset = ExportPreset(name="Subtitle Test", format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec=None, pixel_format="yuv420p", quality_value=18, preset="veryfast", gop_frames=25, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=None)])
+        preset = ExportPreset(
+            name="Subtitle Test",
+            format=ExportFormat.H264,
+            container="mp4",
+            encoder_policy={"mode": "software"},
+            audio_codec=None,
+            pixel_format="yuv420p",
+            quality_value=18,
+            preset="veryfast",
+            gop_frames=25,
+            subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=None)],
+        )
         result = MltExportService(
             TimelineCompiler(repository, RuntimeContext.discover().paths), paths
         ).export(
@@ -3013,8 +3060,19 @@ def test_export_subtitle_scope_preserves_crossing_and_overlapping_cues(tmp_path:
         repository.subtitles.create_subtitle_document(document, segments)
         repository.subtitles.place_subtitle_document(document.id, subtitles.id)
         compiler = TimelineCompiler(repository, paths)
-        full = ET.fromstring(compiler.compile(editor.state, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitles.id, style=None)]).xml)
-        scoped = ET.fromstring(compiler.compile(editor.state, subtitle_frame_range=(20, 50), subtitle_burn_in=[SubtitleBurnIn(track_id=subtitles.id, style=None)]).xml)
+        full = ET.fromstring(
+            compiler.compile(
+                editor.state, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitles.id, style=None)]
+            ).xml
+        )
+        scoped = ET.fromstring(
+            compiler.compile(
+                editor.state,
+                subtitle_frame_range=(20, 50),
+                subtitle_burn_in=[SubtitleBurnIn(track_id=subtitles.id, style=None)],
+            ).xml
+        )
+
         def subtitle_playlist(root):
             producer = root.find("producer/property[@name='mediaflow:subtitle_renderer']/..")
             return next(playlist for playlist in root.findall("playlist")
@@ -3100,10 +3158,27 @@ def test_export_style_watermark_and_trim_reach_the_rendered_video(tmp_path: Path
             width_ratio=0.2,
             opacity=0.8,
         )
-        preset = ExportPreset(name="Styled Trim Test", video_processing=processing, format=ExportFormat.H264, container="mp4", encoder_policy={"mode": "software"}, audio_codec=None, pixel_format="yuv420p", quality_value=18, preset="veryfast", gop_frames=25, watermark=watermark, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=style)])
+        preset = ExportPreset(
+            name="Styled Trim Test",
+            video_processing=processing,
+            format=ExportFormat.H264,
+            container="mp4",
+            encoder_policy={"mode": "software"},
+            audio_codec=None,
+            pixel_format="yuv420p",
+            quality_value=18,
+            preset="veryfast",
+            gop_frames=25,
+            watermark=watermark,
+            subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=style)],
+        )
         editor.set_sequence_in_out(20, 70)
         compiler = TimelineCompiler(repository, RuntimeContext.discover().paths)
-        graph = compiler.compile(editor.state, watermark=watermark, subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=style)])
+        graph = compiler.compile(
+            editor.state,
+            watermark=watermark,
+            subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle_track.id, style=style)],
+        )
         assert str(watermark_source.resolve()) in graph.xml
         assert '<property name="mediaflow:subtitle_renderer">libass</property>' in graph.xml
         assert "qtext" not in graph.xml and "dynamictext" not in graph.xml

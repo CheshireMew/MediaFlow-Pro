@@ -283,6 +283,17 @@ class TimelineCompiler:
         MltGraph.property(
             tractor, "mediaflow:processing_backend", "opengl-movit" if gpu_processing else "cpu",
         )
+        # Sources and lengths are validated by the project before compilation.
+        # Preview and export both open decoders on demand; probing the same
+        # source once per cut makes even a short range export needlessly slow.
+        for producer in root.findall("producer"):
+            service = producer.find("property[@name='mlt_service']")
+            if service is not None and service.text == "avformat":
+                length = producer.find("property[@name='length']")
+                assert length is not None and length.text is not None
+                service.text = "avformat-novalidate"
+                producer.set("in", "0")
+                producer.set("out", str(int(length.text) - 1))
 
         ET.indent(root, space="  ")
         xml = ET.tostring(root, encoding="unicode", xml_declaration=True)

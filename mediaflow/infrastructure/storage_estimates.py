@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
+from typing import Any
+
 from mediaflow.infrastructure.storage_policy import (
     PROXY_AUDIO_BITRATE,
     PROXY_VIDEO_MAX_BITRATE,
@@ -34,40 +38,73 @@ def estimate_proxy_peak_bytes(
     return max(64 * 1024**2, int(container_headroom * output_count))
 
 
-def estimate_download_peak_bytes(
-    duration_seconds: float,
-    *,
-    media_kind: str,
-    resolution: str,
-) -> int | None:
-    if duration_seconds <= 0:
+DOWNLOAD_WORKING_RESERVE_BYTES = 64 * 1024**2
+
+
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if media_kind == "audio" or resolution == "audio":
-        payload_bitrate = 512_000
-    else:
-        normalized = resolution.strip().lower()
-        height_rates = {
-            2160: 120_000_000,
-            1440: 60_000_000,
-            1080: 30_000_000,
-            720: 15_000_000,
-            480: 8_000_000,
-            360: 5_000_000,
-        }
-        if normalized == "best":
-            payload_bitrate = height_rates[2160]
-        else:
-            aliases = {"4k": 2160, "2k": 1440}
-            try:
-                height = aliases[normalized] if normalized in aliases else int(normalized.removesuffix("p"))
-            except ValueError:
+    return float(value) if math.isfinite(value) and value > 0 else None
+
+
+def _selected_download_payload_bytes(
+    info: Mapping[str, Any],
+    duration_seconds: float | None = None,
+) -> int | None:
+    duration = _positive_number(info.get("duration")) or duration_seconds
+    # The parent may contain the aggregate bitrate/size as well. Count only
+    # the selected component streams, never all available formats or both.
+    selected = info.get("requested_formats")
+    if selected:
+        total = 0
+        for item in selected:
+            component_size = _selected_download_payload_bytes(item, duration)
+            if component_size is None:
                 return None
-            selected_height = min(height_rates, key=lambda item: abs(item - height))
-            payload_bitrate = height_rates[selected_height]
-        payload_bitrate += 512_000
-    final_payload = duration_seconds * payload_bitrate / 8
-    # Separate streams, merged output, subtitles and failure archival can coexist.
-    return max(64 * 1024**2, int(final_payload * 4 + 64 * 1024**2))
+            total += component_size
+        return total
+    size = _positive_number(info.get("filesize"))
+    if size is not None:
+        return math.ceil(size)
+    approximate = _positive_number(info.get("filesize_approx"))
+    if approximate is not None:
+        return math.ceil(approximate * 1.15)
+    bitrate = _positive_number(info.get("tbr"))
+    if bitrate is None:
+        rates = [_positive_number(info.get(key)) for key in ("vbr", "abr")]
+        bitrate = sum(rate for rate in rates if rate is not None) or None
+    if bitrate is None or duration is None:
+        return None
+    # yt-dlp reports kb/s. A measured bitrate remains approximate, so reserve
+    # 25% for variable bitrate rather than inventing a rate from resolution.
+    return math.ceil(duration * bitrate * 1000 / 8 * 1.25)
+
+
+def estimate_download_peak_bytes(info: Mapping[str, Any]) -> int | None:
+    """Estimate only yt-dlp's selected media, before any payload is written.
+
+    At most the input stream(s) and one remux/fixup output coexist. Publishing
+    and failure archival rename on the same volume; they do not add copies.
+    Five percent covers container growth, plus a small fixed working reserve.
+    Unknown component sizes stay unknown and are guarded during transfer.
+    """
+    if info.get("entries") is not None:
+        retained = 0
+        peak = 0
+        for entry in info["entries"]:
+            if entry is None:
+                continue
+            payload = _selected_download_payload_bytes(entry)
+            entry_peak = estimate_download_peak_bytes(entry)
+            if payload is None or entry_peak is None:
+                return None
+            peak = max(peak, retained + entry_peak)
+            retained += math.ceil(payload * 1.05)
+        return peak or None
+    payload = _selected_download_payload_bytes(info)
+    if payload is None:
+        return None
+    return math.ceil(payload * 2.05) + DOWNLOAD_WORKING_RESERVE_BYTES
 
 
 def estimate_pcm_audio_peak_bytes(

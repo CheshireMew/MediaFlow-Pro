@@ -118,6 +118,8 @@ def compose_desktop_components(
     settings_persistence = SettingsPersistence(
         SettingsPersistenceContext(
             parent=parent,
+            desktop_settings_path=api.desktop_settings_path,
+            reload_desktop_settings=api.reload_desktop_settings,
             read_desktop_settings=lambda: api.desktop_settings,
             replace_desktop_settings=api.replace_desktop_settings,
             replace_service_settings=api.replace_service_settings,
@@ -126,6 +128,7 @@ def compose_desktop_components(
             refresh_settings_models=lambda *args, **kwargs: projectors.workspace.refresh_settings_models(
                 *args, **kwargs
             ),
+            refresh_recent_projects=lambda: projectors.workspace.refresh_recent_projects(),
             state=state,
             updates=updates,
         )
@@ -202,6 +205,7 @@ def compose_desktop_components(
     )
     workspace = WorkspaceProjector(
         WorkspaceProjectorContext(
+            parent=parent,
             discover_encoder_policy_options=api.discover_encoder_policy_options,
             installed_asr_models=api.installed_asr_models,
             recent_projects=api.recent_projects,

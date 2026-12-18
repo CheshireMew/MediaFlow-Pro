@@ -18,7 +18,13 @@ from mediaflow.domain.project import Asset, AssetBin, AssetFingerprint, Project,
 from mediaflow.domain.project_collection import ProjectCollectionRecord
 from mediaflow.domain.project_records import ExportHistoryRecord, ProjectVersionRecord
 from mediaflow.domain.sequence_variants import SequenceVariantRecord
-from mediaflow.domain.subtitles import SubtitleDocument, SubtitlePlacement, SubtitleSegment, SubtitleWord
+from mediaflow.domain.subtitles import (
+    FixedSubtitleTimelineState,
+    SubtitleDocument,
+    SubtitlePlacement,
+    SubtitleSegment,
+    SubtitleWord,
+)
 from mediaflow.domain.tasks import Task, TaskStopRequest
 from mediaflow.domain.timeline import TimelineMarker, TimelineRange, TimelineState
 from mediaflow.domain.voiceover import (
@@ -358,6 +364,8 @@ class SubtitleDocuments(Protocol):
         follow_clips: bool | None = None,
     ) -> list[SubtitlePlacement]: ...
     def list_subtitle_placements(self, track_id: str) -> list[SubtitlePlacement]: ...
+    def capture_fixed_subtitle_timeline(self, track_ids: list[str]) -> FixedSubtitleTimelineState: ...
+    def restore_fixed_subtitle_timeline(self, state: FixedSubtitleTimelineState) -> None: ...
     def list_subtitle_placements_for_segments(
         self,
         sequence_id: str,

@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import Field, JsonValue
 
 from mediaflow.domain.color_scopes import ColorScopeAnalysis
+from mediaflow.domain.edit_comparison import CutFrameRange
 from mediaflow.domain.enums import (
     MaskShapeKind,
     TrackKind,
@@ -36,6 +37,15 @@ from mediaflow.domain.timeline import (
 )
 
 from .operation_model_common import SequenceArguments
+
+
+class TimelineCutApplyArguments(SequenceArguments):
+    ranges: list[CutFrameRange] = Field(min_length=1, max_length=1000)
+
+
+class TimelineCutApplyResult(DomainModel):
+    before_sequence: Sequence
+    timeline: TimelineState
 
 
 class PortableTimelineArguments(SequenceArguments):

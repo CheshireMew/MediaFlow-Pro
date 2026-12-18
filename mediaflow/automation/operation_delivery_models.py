@@ -102,6 +102,11 @@ class TaskResumeArguments(DomainModel):
     timeout: float | None = Field(default=None, gt=0)
 
 
+class TaskRetryArguments(DomainModel):
+    task_id: str = Field(min_length=1)
+    timeout: float | None = Field(default=None, gt=0)
+
+
 class TaskReceiptResult(DomainModel):
     task: Task
 

@@ -25,6 +25,7 @@ class MltPreviewItem : public QQuickItem
     Q_PROPERTY(int bufferedFrames READ bufferedFrames NOTIFY bufferedFramesChanged)
     Q_PROPERTY(int position READ position NOTIFY positionChanged)
     Q_PROPERTY(int duration READ duration NOTIFY durationChanged)
+    Q_PROPERTY(QSize frameSize READ frameSize NOTIFY frameSizeChanged)
     Q_PROPERTY(double playbackRate READ playbackRate WRITE setPlaybackRate NOTIFY playbackRateChanged)
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
     Q_PROPERTY(int droppedFrames READ droppedFrames NOTIFY droppedFramesChanged)
@@ -53,6 +54,7 @@ public:
     int bufferedFrames() const { return m_bufferedFrames; }
     int position() const { return m_position; }
     int duration() const { return m_duration; }
+    QSize frameSize() const { return m_frameSize; }
     double playbackRate() const { return m_playbackRate; }
     void setPlaybackRate(double value);
     double volume() const { return m_volume; }
@@ -81,6 +83,7 @@ signals:
     void bufferedFramesChanged();
     void positionChanged();
     void durationChanged();
+    void frameSizeChanged();
     void playbackRateChanged();
     void volumeChanged();
     void droppedFramesChanged();
@@ -110,6 +113,7 @@ signals:
 protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    void itemChange(ItemChange change, const ItemChangeData &data) override;
 
 private slots:
     void queueFrame(const QImage &image, int frame, int duration, quint64 requestId);
@@ -133,6 +137,7 @@ private:
     void clearError();
     void scheduleOpen(bool preservePosition = true);
     void openIfReady();
+    void updatePreviewSize();
     bool screenSupportsHdr() const;
 
     QString m_source;
@@ -153,13 +158,13 @@ private:
     bool m_hdrEnabled = false;
     bool m_hdrActive = false;
     QImage m_frame;
+    QSize m_frameSize;
     QQueue<PendingFrame> m_pendingFrames;
     int m_requestedPosition = 0;
     int m_lastPlaybackFrame = -1;
     int m_dropWarmupFramesRemaining = 0;
     bool m_seekPending = false;
-    int m_seekRetryAttempts = 0;
-    QTimer m_seekRetryTimer;
+    QTimer m_resizeTimer;
     bool m_frameDeliveryScheduled = false;
     bool m_openScheduled = false;
     std::atomic<quint64> m_requestId{0};

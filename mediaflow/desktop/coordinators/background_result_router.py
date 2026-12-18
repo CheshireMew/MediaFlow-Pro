@@ -339,7 +339,3 @@ class BackgroundResultRouter:
         self._context.state.presentation.preview_status = "ready"
         self._context.state.presentation.preview_error = ""
         self._context.updates.commit(preview_graph=True)
-        if self._context.state.presentation.pending_preview_range is not None:
-            start_frame, end_frame = self._context.state.presentation.pending_preview_range
-            self._context.state.presentation.pending_preview_range = None
-            self._context.updates.request_preview_range(start_frame, end_frame)

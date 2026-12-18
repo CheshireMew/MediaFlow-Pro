@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import sqlite3
 import struct
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -14,6 +17,7 @@ from pathlib import Path
 import psutil
 import pytest
 from aiohttp import ClientSession
+from PySide6.QtCore import QCoreApplication, QEvent
 
 import mediaflow.service.client as service_client_module
 import mediaflow.service.desktop_application_proxy as desktop_application_module
@@ -27,6 +31,7 @@ from mediaflow.domain.enums import TrackKind, TransitionKind
 from mediaflow.domain.project import ProjectProfile
 from mediaflow.domain.settings import DesktopSettings, ServiceSettings
 from mediaflow.domain.subtitles import SubtitleSegment
+from mediaflow.domain.task_commands import ImportAssetCommand
 from mediaflow.infrastructure.project_lock import ProcessFileLock
 from mediaflow.infrastructure.project_operation_repository import (
     ProjectOperationRepository,
@@ -209,6 +214,136 @@ def test_sync_shutdown_waits_until_the_resident_service_process_exits(
 
     assert discovery.belongs_to_live_process() is False
     assert not (service_root / "discovery.json").exists()
+
+
+@pytest.mark.parametrize("existing_service,fail_on_exit", [(False, False), (True, False), (True, True)])
+def test_desktop_exit_stops_service_and_releases_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_service: bool,
+    fail_on_exit: bool,
+) -> None:
+    from mediaflow.desktop import app as desktop_app
+    from mediaflow.desktop import bootstrap
+
+    paths = ServicePaths.discover()
+    discovery: ServiceDiscovery | None = None
+    project_root = tmp_path / "desktop-exit"
+    if existing_service:
+        call_sync("service.status")
+
+    def run_desktop() -> int:
+        nonlocal discovery
+        application = DesktopEditorApplication()
+        project = application.create_project(project_root, "Desktop Exit")
+        project.timeline(project.get_project().main_sequence_id).add_track(TrackKind.VIDEO, "Saved track")
+        discovery = ServiceDiscovery.read(paths.discovery)
+        assert discovery.belongs_to_live_process()
+        try:
+            if fail_on_exit:
+                raise RuntimeError("controlled desktop exit failure")
+            return 7
+        finally:
+            project.close()
+            application.close_client_transport()
+
+    monkeypatch.setattr(desktop_app, "main", run_desktop)
+    if fail_on_exit:
+        with pytest.raises(RuntimeError, match="controlled desktop exit failure"):
+            bootstrap.main()
+    else:
+        assert bootstrap.main() == 7
+
+    assert discovery is not None
+    assert discovery.belongs_to_live_process() is False
+    assert not paths.discovery.exists()
+    with ProjectRepository.open(project_root, writable=True) as repository:
+        state = repository.timeline.load_timeline(repository.projects.get_project().main_sequence_id)
+        assert [track.name for track in state.tracks] == ["Saved track"]
+
+
+async def test_desktop_exit_keeps_external_atomic_call_until_it_finishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = EditorServiceServer(
+        paths=_paths(tmp_path / "shared-service"), application_factory=EditorApplication,
+    )
+    discovery = await server.start()
+    client = EditorServiceClient(discovery)
+    started, release = threading.Event(), threading.Event()
+    original = server._operations.automation.execute
+
+    def execute(envelope):
+        if envelope.operation == "runtime.inspect":
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("External call was not released")
+            return {"ok": True, "result": {"completed": True}}
+        return original(envelope)
+
+    monkeypatch.setattr(server._operations.automation, "execute", execute)
+    pending = asyncio.create_task(client.execute(_request("runtime.inspect", request_id="external-atomic")))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        assert (await client.call("service.status"))["active_task_count"] == 0
+        result = await client.call("service.shutdown_when_idle")
+        assert result == {"stopping": False, "deferred": True}
+        assert not server._stop.is_set()
+        assert not pending.done()
+        release.set()
+        assert await asyncio.wait_for(pending, 5) == {"ok": True, "result": {"completed": True}}
+        await asyncio.wait_for(server.serve(), 3)
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        await server.stop()
+
+
+async def test_desktop_exit_keeps_another_workspace_connected(tmp_path: Path) -> None:
+    server = EditorServiceServer(
+        paths=_paths(tmp_path / "shared-workspace"), application_factory=EditorApplication,
+    )
+    discovery = await server.start()
+    client = EditorServiceClient(discovery)
+    try:
+        workspace = await client.call("workspace.attach", {"client_id": "another-desktop"})
+        assert (await client.call("service.shutdown_when_idle"))["deferred"] is True
+        assert not server._stop.is_set()
+        await client.call("workspace.detach", {
+            "client_id": "another-desktop", "workspace_session_id": workspace["workspace_session_id"],
+        })
+        await asyncio.wait_for(server.serve(), 3)
+    finally:
+        await server.stop()
+
+
+async def test_idle_shutdown_waits_for_cancelled_call_worker_to_finish(tmp_path: Path) -> None:
+    server = EditorServiceServer(
+        paths=_paths(tmp_path / "cancelled-call"), application_factory=EditorApplication,
+    )
+    discovery = await server.start()
+    client = EditorServiceClient(discovery)
+    started, release = threading.Event(), threading.Event()
+
+    def work() -> None:
+        started.set()
+        release.wait(10)
+
+    pending = asyncio.create_task(server._execution.run("runtime", work))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert server._execution.pending_count == 1
+        assert (await client.call("service.shutdown_when_idle"))["deferred"] is True
+        assert not server._stop.is_set()
+        release.set()
+        await asyncio.wait_for(server.serve(), 3)
+    finally:
+        release.set()
+        await server.stop()
 
 
 def test_service_discovery_does_not_treat_a_zombie_as_live(
@@ -2131,6 +2266,190 @@ def test_agent_event_updates_the_qml_bound_track_model(
     finally:
         controllers.shutdown()
         call_sync("service.shutdown", {"force": True}, start_if_needed=False)
+
+
+def _execute_cli_request(request: dict) -> dict:
+    completed = subprocess.run(
+        [sys.executable, "-m", "mediaflow.cli", "execute", "--request", "-"],
+        input=json.dumps(request), capture_output=True, text=True, encoding="utf-8",
+        cwd=Path(__file__).resolve().parents[3], timeout=30, check=False,
+    )
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    response = json.loads(completed.stdout)
+    assert response["ok"] is True, response
+    return response["result"]
+
+
+def test_cli_changes_refresh_home_after_the_project_is_closed(tmp_path: Path, qtbot) -> None:
+    controllers = EditorControllers(application=DesktopEditorApplication())
+    try:
+        controllers.session.lifecycle.create_and_open(tmp_path, "Home live updates")
+        root = controllers.session.state.binding.require_current().project_dir
+        controllers.workspace_project.closeProject()
+        qtbot.waitUntil(lambda: not controllers.workspace.projectReleasePending, timeout=5000)
+        model = controllers.workspace.recentProjectsModel
+        qtbot.waitUntil(lambda: model.rowCount() == 1, timeout=5000)
+        assert controllers.session.state.binding.current is None
+        renamed = _execute_cli_request(_request(
+            "project.rename", project=str(root), request_id="home-cli-rename", base_revision=0,
+            arguments={"name": "Renamed by CLI"},
+        ))
+        qtbot.waitUntil(lambda: model.get(0)["name"] == "Renamed by CLI", timeout=5000)
+
+        source = tmp_path / "recording.wav"
+        source.write_bytes(b"intentionally invalid media")
+        receipt = _execute_cli_request(_request(
+            "asset.import", project=str(root), request_id="home-cli-failed-import",
+            base_revision=renamed["project_revision"], arguments={"source": str(source)},
+        ))
+        failed = _execute_cli_request(_request(
+            "task.wait", project=str(root), request_id="home-cli-wait-failure",
+            arguments={"task_id": receipt["result"]["task"]["id"], "timeout": 20},
+        ))
+        assert failed["result"]["task"]["status"] == "failed"
+        qtbot.waitUntil(lambda: controllers.workspace.homeSummary["failedTaskCount"] == 1, timeout=5000)
+        assert model.get(0)["failedTaskCount"] == 1
+
+        _write_wave(source)
+        receipt = _execute_cli_request(_request(
+            "asset.import", project=str(root), request_id="home-cli-successful-retry",
+            base_revision=failed["project_revision"], arguments={"source": str(source)},
+        ))
+        succeeded = _execute_cli_request(_request(
+            "task.wait", project=str(root), request_id="home-cli-wait-success",
+            arguments={"task_id": receipt["result"]["task"]["id"], "timeout": 20},
+        ))
+        assert succeeded["result"]["task"]["status"] == "completed"
+        qtbot.waitUntil(
+            lambda: controllers.workspace.homeSummary["failedTaskCount"] == 0
+            and controllers.workspace.homeSummary["runningTaskCount"] == 0, timeout=5000,
+        )
+        assert model.get(0)["failedTaskCount"] == 0
+        assert controllers.session.state.binding.current is None
+    finally:
+        controllers.shutdown()
+        shutdown_sync_service()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_cli_import_and_subtitle_edit_update_the_open_desktop(tmp_path: Path, qtbot) -> None:
+    controllers = EditorControllers(application=DesktopEditorApplication())
+    errors = []
+    controllers.session.events.errorOccurred.connect(errors.append)
+    try:
+        controllers.session.lifecycle.create_and_open(tmp_path, "Open CLI updates")
+        project = controllers.session.state.binding.require_current()
+        root = str(project.project_dir)
+        source = tmp_path / "subtitles.srt"
+        source.write_text("1\n00:00:00,000 --> 00:00:01,000\nOriginal text\n", encoding="utf-8")
+        receipt = _execute_cli_request(_request(
+            "task.start", project=root, request_id="open-cli-import-subtitle",
+            base_revision=project.content_revision(), arguments={
+                "sequence_id": project.get_project().main_sequence_id,
+                "task_command": ImportAssetCommand(
+                    source_path=str(source), purpose="subtitle",
+                ).model_dump(mode="json"),
+            },
+        ))
+        imported = _execute_cli_request(_request(
+            "task.wait", project=root, request_id="open-cli-wait-subtitle",
+            arguments={"task_id": receipt["result"]["task"]["id"], "timeout": 20},
+        ))
+        assert imported["result"]["task"]["status"] == "completed"
+        models = controllers.session.models
+        qtbot.waitUntil(
+            lambda: models.assets.rowCount() == 1 and models.documents.rowCount() == 1, timeout=5000,
+        )
+        qtbot.waitUntil(lambda: models.segments.rowCount() == 1, timeout=5000)
+        document_id = models.documents.get(0)["documentId"]
+        segment = project.list_subtitle_segments(document_id)[0]
+        _execute_cli_request(_request(
+            "subtitle.segment.update", project=root, request_id="open-cli-edit-subtitle",
+            base_revision=project.content_revision(), arguments={
+                "document_id": document_id, "segment_id": segment.id,
+                "start_frame": segment.start_frame, "end_frame": segment.end_frame,
+                "text": "Updated by the external Agent",
+            },
+        ))
+        qtbot.waitUntil(
+            lambda: models.segments.get(0)["text"] == "Updated by the external Agent", timeout=5000,
+        )
+        assert controllers.session.state.binding.current is project
+        assert errors == []
+    finally:
+        controllers.shutdown()
+        shutdown_sync_service()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_external_project_update_retries_after_a_transient_read_failure(
+    tmp_path: Path, monkeypatch, qtbot,
+) -> None:
+    controllers = EditorControllers(application=DesktopEditorApplication())
+    errors = []
+    controllers.session.events.errorOccurred.connect(errors.append)
+    try:
+        controllers.session.lifecycle.create_and_open(tmp_path, "Retry external updates")
+        project = controllers.session.state.binding.require_current()
+        original_reload = project.reload_external_changes
+        calls = 0
+
+        def fail_once() -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("temporary snapshot failure")
+            original_reload()
+
+        monkeypatch.setattr(project, "reload_external_changes", fail_once)
+        _execute_cli_request(_request(
+            "timeline.track.add", project=str(project.project_dir), request_id="retry-external-track",
+            base_revision=project.content_revision(), arguments={
+                "sequence_id": project.get_project().main_sequence_id,
+                "kind": "video", "name": "Recovered automatically",
+            },
+        ))
+        model = controllers.timeline_view.tracksModel
+        qtbot.waitUntil(
+            lambda: "Recovered automatically" in {model.get(row)["name"] for row in range(model.rowCount())},
+            timeout=5000,
+        )
+        assert calls == 2
+        assert len(errors) == 1 and "将自动重试" in errors[0]
+    finally:
+        controllers.shutdown()
+        shutdown_sync_service()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_external_project_update_follows_draft_release_without_a_focus_change(tmp_path: Path, qtbot) -> None:
+    controllers = EditorControllers(application=DesktopEditorApplication())
+    try:
+        controllers.session.lifecycle.create_and_open(tmp_path, "Protected draft")
+        project = controllers.session.state.binding.require_current()
+        notifications = []
+        controllers.workspace.projectStateChanged.connect(lambda: notifications.append(True))
+        controllers.workspace_project.beginCollaborationDraft("/project/name")
+        _execute_cli_request(_request(
+            "project.rename", project=str(project.project_dir), request_id="rename-under-draft",
+            base_revision=project.content_revision(), arguments={"name": "Updated while editing"},
+        ))
+        qtbot.waitUntil(lambda: bool(controllers.session.lifecycle._deferred_events), timeout=5000)
+        assert controllers.workspace_project.hasCollaborationDraft("/project/name") is True
+        assert notifications == []
+        controllers.workspace_project.discardCollaborationDraft("/project/name")
+        qtbot.waitUntil(lambda: not controllers.session.lifecycle._deferred_events, timeout=5000)
+        assert notifications
+        assert controllers.workspace.projectName == "Updated while editing"
+        assert controllers.session.lifecycle._pending_projection is None
+    finally:
+        controllers.shutdown()
+        shutdown_sync_service()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def test_desktop_runtime_tool_call_crosses_the_real_service_boundary(

@@ -468,6 +468,58 @@ def test_media_thumbnail_uses_first_visible_video_frame_and_scales_images(
         assert not list(repository.project_dir.rglob(".mf-*"))
 
 
+def test_frame_capture_seeks_before_decoding_and_keeps_the_requested_picture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = RuntimeContext.discover().paths
+    source = tmp_path / "capture.mp4"
+    generate_black_intro_video(source, paths)
+    with ProjectRepository.create(tmp_path / "Capture", "Capture") as repository:
+        asset = AssetService(repository, MediaProbe(paths)).import_external(source)
+        service = MediaThumbnailService(paths)
+        commands: list[list[str]] = []
+        run = service.ffmpeg.run
+
+        def capture(arguments, **kwargs):
+            commands.append(list(arguments))
+            return run(arguments, **kwargs)
+
+        monkeypatch.setattr(service.ffmpeg, "run", capture)
+        profile = repository.sequences.get_sequence(
+            repository.projects.get_project().main_sequence_id,
+        ).profile
+        image = service.capture_frame(repository, asset, frame=30, profile=profile)
+        rendered = QImage(str(image))
+        pixel = rendered.pixelColor(rendered.width() // 2, rendered.height() // 2)
+        assert pixel.red() > 150 and pixel.red() > pixel.green() * 2
+        assert commands[0].index("-ss") < commands[0].index("-i")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows background media scheduling")
+def test_background_media_yields_cpu_and_keeps_complete_audio_output() -> None:
+    import psutil
+
+    from mediaflow.infrastructure.ffmpeg_runner import FfmpegRunner
+
+    runner = FfmpegRunner(RuntimeContext.discover().paths.ffmpeg)
+    pipe = runner.open_output_pipe([
+        "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+        "-ac", "1", "-f", "s16le", "-",
+    ])
+    try:
+        process = psutil.Process(pipe._process.pid)
+        assert process.nice() == psutil.BELOW_NORMAL_PRIORITY_CLASS
+        payload = bytearray()
+        while chunk := pipe.read(4096):
+            payload.extend(chunk)
+        result = pipe.finish(timeout=5)
+        assert result.returncode == 0, result.stderr
+        assert len(payload) == 16000 * 2
+    finally:
+        pipe.abort()
+
+
 def test_thumbnail_cache_tracks_content_when_size_and_timestamp_are_unchanged(
     tmp_path: Path,
 ) -> None:

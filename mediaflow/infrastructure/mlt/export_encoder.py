@@ -35,7 +35,17 @@ class MltExportEncoder:
             if policy is None:
                 raise ValueError("Video export requires a video encoder policy")
             codec = self.resolver.resolve(preset.format, policy).codec
-        return RuntimeExportPreset.model_validate({**preset.model_dump(mode="python"), "video_codec": codec})
+        # The AV1 catalog uses SVT's numeric speed scale. NVENC and QSV use
+        # different names; passing SVT's "8" makes a working GPU look broken.
+        speed = preset.preset
+        if preset.format == ExportFormat.AV1 and speed.isdecimal():
+            if codec_backend(codec) == "nvenc":
+                speed = "p4"
+            elif codec_backend(codec) == "qsv":
+                speed = "medium"
+        return RuntimeExportPreset.model_validate({
+            **preset.model_dump(mode="python"), "video_codec": codec, "preset": speed,
+        })
 
     def execution_identity(self, preset: ExportPreset) -> dict[str, object]:
         runtime_preset = self.resolve_preset(preset)

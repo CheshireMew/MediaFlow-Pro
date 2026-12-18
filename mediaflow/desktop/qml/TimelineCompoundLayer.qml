@@ -93,37 +93,19 @@ Item {
                     strokeWidth: 2.2
                 }
             }
-            MouseArea {
+            TimelineClipInteraction {
                 id: compoundMouse
                 anchors.fill: parent
-                hoverEnabled: true
-                preventStealing: true
-                acceptedButtons: Qt.LeftButton
-                property real pressContentX: 0
-                property real pressContentY: 0
-                cursorShape: view.canEdit
-                    ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor)
-                    : Qt.ArrowCursor
-                onPressed: function (mouse) {
-                    mediaflow.timelineViewController.selectCompoundClip(compoundId);
-                    if (view.canEdit) {
-                        const point = compoundDelegate.mapToItem(
-                            compoundClipLayer, mouse.x, mouse.y);
-                        pressContentX = point.x;
-                        pressContentY = point.y;
-                        view.beginClipDrag(primaryClipId, trackPosition, trackKind);
-                    }
-                }
-                onPositionChanged: function (mouse) {
-                    if (!pressed || view.draggingClipId !== primaryClipId)
-                        return;
-                    const point = compoundDelegate.mapToItem(compoundClipLayer, mouse.x, mouse.y);
-                    view.updateClipDrag(primaryClipId, startFrame, trackPosition, point.x - pressContentX, point.y - pressContentY);
-                }
-                onReleased: function (mouse) {
-                    view.finishClipDrag(primaryClipId, startFrame, trackPosition, view.snapEnabled && (mouse.modifiers & Qt.ShiftModifier) === 0);
-                }
-                onCanceled: view.cancelClipDrag()
+                view: compoundClipLayer.view
+                clipItem: compoundDelegate
+                layerItem: compoundClipLayer
+                clipId: compoundDelegate.primaryClipId
+                compoundId: compoundDelegate.compoundId
+                startFrame: compoundDelegate.startFrame
+                trackPosition: compoundDelegate.trackPosition
+                trackKind: compoundDelegate.trackKind
+                audioTrackPosition: -1
+                dragEnabled: view.canEdit
             }
         }
     }

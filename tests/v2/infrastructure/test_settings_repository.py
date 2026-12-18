@@ -11,6 +11,7 @@ from mediaflow.domain.settings import DesktopSettings, ServiceSettings
 from mediaflow.infrastructure.settings_repository import (
     DesktopSettingsRepository,
     ServiceSettingsRepository,
+    SettingsChangedError,
     SettingsContentError,
 )
 from scripts.migrate_settings import split_legacy_settings
@@ -170,3 +171,112 @@ def test_legacy_settings_migration_refuses_to_overwrite_either_target(
     assert source.is_file()
     assert not service_target.exists()
     assert desktop_target.read_text(encoding="utf-8") == "owned by desktop"
+
+
+def test_desktop_save_preserves_external_recent_project_removal(tmp_path: Path) -> None:
+    path = tmp_path / "desktop-settings.json"
+    repository = DesktopSettingsRepository(path)
+    initial = repository.load()
+    initial.ui.recent_project_paths = [str(tmp_path / "test"), str(tmp_path / "user")]
+    repository.save(initial)
+    local = repository.load()
+    external = DesktopSettingsRepository(path)
+    edited = external.load()
+    edited.ui.recent_project_paths = [str(tmp_path / "user")]
+    edited.ui.theme = "high_contrast"
+    external.save(edited)
+
+    local.ui.window_width = 1200
+    saved = repository.save_changes(local)
+
+    assert saved.ui.window_width == 1200
+    assert saved.ui.theme == "high_contrast"
+    assert saved.ui.recent_project_paths == edited.ui.recent_project_paths
+    assert DesktopSettingsRepository(path).load() == saved
+
+
+def test_desktop_recent_project_merge_does_not_restore_external_removals(tmp_path: Path) -> None:
+    path = tmp_path / "desktop-settings.json"
+    repository = DesktopSettingsRepository(path)
+    initial = repository.load()
+    deleted, kept, local_new, remote_new = [str(tmp_path / name) for name in ("test", "user", "new", "other")]
+    initial.ui.recent_project_paths = [deleted, kept]
+    repository.save(initial)
+    local = repository.load()
+    local.ui.recent_project_paths = [local_new, deleted, kept]
+    external = DesktopSettingsRepository(path)
+    edited = external.load()
+    edited.ui.recent_project_paths = [remote_new, kept]
+    external.save(edited)
+
+    saved = repository.save_changes(local)
+
+    assert saved.ui.recent_project_paths == [local_new, kept, remote_new]
+    assert deleted not in DesktopSettingsRepository(path).load().ui.recent_project_paths
+
+
+def test_desktop_reload_retains_pending_local_preferences(tmp_path: Path) -> None:
+    path = tmp_path / "desktop-settings.json"
+    repository = DesktopSettingsRepository(path)
+    initial = repository.load()
+    initial.ui.recent_project_paths = [str(tmp_path / "test")]
+    repository.save(initial)
+    local = repository.load()
+    local.ui.preview_volume = .4
+    local.ui.workspace_layouts.standard.timeline_height = 480
+    external = DesktopSettingsRepository(path)
+    edited = external.load()
+    edited.ui.recent_project_paths = []
+    edited.ui.workspace_layouts.standard.inspector_panel_width = 350
+    external.save(edited)
+
+    reloaded = repository.reload_changes(local)
+
+    assert reloaded.ui.recent_project_paths == []
+    assert reloaded.ui.preview_volume == .4
+    assert reloaded.ui.workspace_layouts.standard.timeline_height == 480
+    assert reloaded.ui.workspace_layouts.standard.inspector_panel_width == 350
+    assert repository.save_changes(reloaded) == reloaded
+
+
+def test_desktop_save_retries_a_concurrent_external_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "desktop-settings.json"
+    repository = DesktopSettingsRepository(path)
+    local = repository.load()
+    local.ui.window_width = 1200
+    original_save = repository.save
+    attempts = 0
+
+    def save_after_external_change(settings: DesktopSettings) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            external = DesktopSettingsRepository(path)
+            edited = external.load()
+            edited.ui.theme = "high_contrast"
+            external.save(edited)
+        original_save(settings)
+
+    monkeypatch.setattr(repository, "save", save_after_external_change)
+    saved = repository.save_changes(local)
+
+    assert attempts == 2
+    assert saved.ui.window_width == 1200
+    assert saved.ui.theme == "high_contrast"
+
+
+def test_direct_settings_replacement_still_rejects_stale_content(tmp_path: Path) -> None:
+    path = tmp_path / "desktop-settings.json"
+    first = DesktopSettingsRepository(path)
+    stale = first.load()
+    external = DesktopSettingsRepository(path)
+    edited = external.load()
+    edited.ui.theme = "high_contrast"
+    external.save(edited)
+
+    with pytest.raises(SettingsChangedError, match="另一个进程"):
+        first.save(stale)
+
+    assert DesktopSettingsRepository(path).load() == edited

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ from .cookie_store import CookieStore
 from .diagnostics_bundle import DiagnosticsBundleService
 from .dubbing_runtime import InfrastructureDubbingRuntime
 from .export_quality import ExportQualityService
+from .export_recovery import ExportRecoveryStore
 from .fcpxml_export import FcpxmlExportService
 from .file_fingerprint import fingerprint_file, fingerprint_matches
 from .mlt import (
@@ -240,6 +242,8 @@ class InfrastructureExportTaskRuntime:
         self._documents = documents
         self._paths = paths
         self._web = WebRenderService(documents, paths)
+        self._recovery = ExportRecoveryStore(documents.project_dir)
+        self._recovery_tokens: dict[Path, str] = {}
 
     @contextmanager
     def snapshot(self) -> Iterator[tuple[ProjectTaskDocuments, InfrastructureExportTaskRuntime]]:
@@ -281,7 +285,18 @@ class InfrastructureExportTaskRuntime:
         progress: ProgressCallback,
         check_cancelled: CancellationCheck,
     ) -> ExportResult:
-        return cast(
+        exporter = MltExportService(TimelineCompiler(self._documents, self._paths), self._paths)
+        output = Path(output_path).resolve()
+        identity = self._recovery.identity(state, preset, self._documents.content_revision(), exporter)
+        restored = self._recovery.restore(
+            state, preset, output, identity, exporter, overwrite=overwrite,
+            progress=progress, check_cancelled=check_cancelled,
+        )
+        if restored is not None:
+            result, token = restored
+            self._recovery_tokens[result.output_path] = token
+            return result
+        result = cast(
             ExportResult,
             self.export_sequences_atomically(
                 [
@@ -296,6 +311,19 @@ class InfrastructureExportTaskRuntime:
                 check_cancelled=check_cancelled,
             )[0],
         )
+        try:
+            self._recovery_tokens[result.output_path] = self._recovery.save(result, identity)
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Could not preserve export recovery checkpoint", exc_info=True,
+            )
+        return result
+
+    def finalize_export_recovery(self, output_path: str | Path) -> None:
+        output = Path(output_path).resolve()
+        token = self._recovery_tokens.pop(output, None)
+        if token is not None:
+            self._recovery.complete(output, token)
 
     def export_sequences_atomically(
         self,
@@ -314,20 +342,9 @@ class InfrastructureExportTaskRuntime:
             mlt_requests,
             overwrite=overwrite,
         )
-        if len(requests) == 1:
-            request = requests[0]
-            segmented = SegmentedExportService(self._documents, self._paths)
-            if segmented.can_build_automatically(request.state, request.preset):
-                return (
-                    segmented.build_automatic(
-                        request.state,
-                        request.preset,
-                        request.output_path,
-                        overwrite=overwrite,
-                        progress=progress,
-                        check_cancelled=check_cancelled,
-                    ).export,
-                )
+        # Ordinary exports render video, subtitles and continuous audio together.
+        # Cached visual units are an explicit build_sequence request, not a
+        # duration-based detour that adds a full audio pass to a cold export.
         for request in requests:
             check_cancelled()
             self._web.ensure_sequence(

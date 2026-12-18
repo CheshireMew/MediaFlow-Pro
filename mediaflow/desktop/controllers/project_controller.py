@@ -157,6 +157,8 @@ class ProjectSession(QObject):
             raise RuntimeError("请先打开一个项目")
         if self.state.binding.require_current().read_only:
             raise PermissionError("项目以只读方式打开")
+        if self.state.binding.timeline.state.sequence.cut_comparison is not None:
+            raise PermissionError("请切回剪辑后视图再修改内容")
 
     def _active_sequence_has_renderable_content(self) -> bool:
         if not self.state.binding.current or not self.state.binding.timeline:

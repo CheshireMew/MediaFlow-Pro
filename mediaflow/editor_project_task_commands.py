@@ -61,9 +61,9 @@ class EditorProjectTaskWorkflowCommands:
             allow_existing=allow_existing,
         )
 
-    def retry_task(self, task_id: str) -> Task:
+    def retry_task(self, task_id: str, *, idempotency_key: str | None = None) -> Task:
         self._require_writable()
-        return self._tasks.retry(task_id)
+        return self._tasks.retry(task_id, idempotency_key=idempotency_key)
 
     def pause_task(self, task_id: str) -> None:
         self._require_writable()

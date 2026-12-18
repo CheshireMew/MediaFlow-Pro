@@ -302,6 +302,10 @@ class ExportTaskHandlers(ProjectTaskHandler):
 
         def commit_history() -> None:
             self.history_documents.records.save_export_history(history)
+            self.history_documents.enlist_transaction_publication(
+                on_commit=lambda: self.runtime.finalize_export_recovery(history.output_path),
+                on_rollback=lambda _error: None,
+            )
 
         context.on_discard(discard_quality)
         context.defer_project_change(commit_history)
@@ -359,7 +363,9 @@ class ExportTaskHandlers(ProjectTaskHandler):
                     selections = [SubtitleBurnIn(track_id=track.id)
                         for track in state.effective_tracks(TrackKind.SUBTITLE)
                         if self.documents.subtitles.list_subtitle_placements(track.id)]
-                preset = preset.model_copy(update={"subtitle_burn_in": resolve_subtitle_burn_in(state, selections)})
+                preset = preset.model_copy(
+                    update={"subtitle_burn_in": resolve_subtitle_burn_in(state, selections)}
+                )
                 prefix = f"{index:02d}-"
                 suffix = (
                     f"-{candidate.id[:8]}.{preset.preferred_extension}"

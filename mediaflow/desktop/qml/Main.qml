@@ -34,6 +34,7 @@ ApplicationWindow {
     property bool windowStateReady: false
     property int restorableWidth: 1600
     property int restorableHeight: 980
+    property bool restorableMaximized: false
     readonly property var downloadResolutionOptions: {
         if (window.downloadPlanIsAudio)
             return [{label: qsTr("仅下载音频"), value: "audio"}]
@@ -114,16 +115,21 @@ ApplicationWindow {
         width = restorableWidth
         height = restorableHeight
         windowStateReady = true
-        if (Boolean(data.windowMaximized))
+        restorableMaximized = Boolean(data.windowMaximized)
+        if (restorableMaximized)
             Qt.callLater(window.showMaximized)
     }
     onWidthChanged: {
-        if (windowStateReady && visibility === Window.Windowed)
+        if (windowStateReady && visibility === Window.Windowed) {
             restorableWidth = width;
+            windowStateSave.restart();
+        }
     }
     onHeightChanged: {
-        if (windowStateReady && visibility === Window.Windowed)
+        if (windowStateReady && visibility === Window.Windowed) {
             restorableHeight = height;
+            windowStateSave.restart();
+        }
     }
     onMinimumWidthChanged: {
         if (windowStateReady)
@@ -134,8 +140,25 @@ ApplicationWindow {
             Qt.callLater(clampWindowToScreen);
     }
     onScreenChanged: Qt.callLater(clampWindowToScreen)
-    onClosing: mediaflow.workspaceSettingsController.saveWindowState(
-        restorableWidth, restorableHeight, visibility === Window.Maximized)
+    onVisibilityChanged: {
+        if (windowStateReady && (visibility === Window.Windowed || visibility === Window.Maximized)) {
+            restorableMaximized = visibility === Window.Maximized;
+            windowStateSave.restart();
+        }
+    }
+    onClosing: {
+        window.contentItem.forceActiveFocus();
+        windowStateSave.stop();
+        mediaflow.workspaceSettingsController.flushWorkspaceState();
+        mediaflow.workspaceSettingsController.saveWindowState(
+            restorableWidth, restorableHeight, restorableMaximized);
+    }
+    Timer {
+        id: windowStateSave
+        interval: 400
+        onTriggered: mediaflow.workspaceSettingsController.saveWindowState(
+            window.restorableWidth, window.restorableHeight, window.restorableMaximized)
+    }
 
     ColumnLayout {
         anchors.fill: parent

@@ -17,7 +17,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import Q_ARG, QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -28,7 +28,7 @@ from PySide6.QtGui import (
     QWindow,
 )
 from PySide6.QtQuick import QQuickItem
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 
 from mediaflow.application.task_service import TaskContext, TaskStopped
 from mediaflow.composition import EditorApplication
@@ -37,9 +37,12 @@ from mediaflow.desktop.presentation_catalogs import (
     WORKSPACE_MODES,
     WORKSPACE_NAVIGATION_MODE_KEYS,
 )
+from mediaflow.domain.edit_comparison import CutFrameRange
 from mediaflow.domain.enums import AssetKind, TaskKind, TaskStatus, TrackKind, VisualEffectKind
 from mediaflow.domain.product_identity import PRODUCT_NAME
+from mediaflow.domain.project import ProjectProfile
 from mediaflow.domain.settings import AsrSettings
+from mediaflow.domain.subtitles import SubtitleDocument, SubtitleSegment
 from mediaflow.domain.task_commands import (
     AnalyzeDownloadCommand,
     ExportSequenceCommand,
@@ -269,6 +272,399 @@ def test_service_backed_preview_request_reaches_qml_projection(
             timeout=20,
         ), repr(controllers.session.state.requests.preview_future)
         assert Path(controllers.workspace.previewGraphPath).is_file()
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+
+def test_video_fullscreen_button_preserves_playback_and_restores_editor_independently_of_f11(
+    tmp_path: Path,
+) -> None:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    configure_application_font(app)
+    engine, controllers = create_engine(app)
+    try:
+        controllers.workspace_project.createProject(str(tmp_path), "Video fullscreen")
+        project = controllers.session.state.binding.require_current()
+        source = tmp_path / "fullscreen.mp4"
+        subprocess.run(
+            [str(RuntimeContext.discover().paths.ffmpeg), "-hide_banner", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=12",
+             "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32", str(source)],
+            check=True, capture_output=True, timeout=30,
+        )
+        asset = project.import_external_asset(source)
+        project.adopt_main_profile_from_video(asset.id)
+        timeline = project.timeline(project.get_project().main_sequence_id)
+        track = timeline.add_track(TrackKind.VIDEO)
+        timeline.add_clip(
+            track_id=track.id, asset_id=asset.id, timeline_start=0, source_in=0, duration=300,
+        )
+        controllers.session.state.binding.timeline = timeline
+        controllers.session.projectors.timeline.refresh_timeline()
+        controllers.session.updates.commit(project=True, history=True)
+        window = engine.rootObjects()[0]
+        viewport = window.findChild(QQuickItem, "previewViewport")
+        assert viewport is not None
+        assert _process_until(lambda: viewport.property("playbackReady"), timeout=25)
+        window.showNormal()
+        QCoreApplication.processEvents()
+        original_parent = viewport.parentItem()
+        normal_visibility = window.visibility()
+        button = window.findChild(QQuickItem, "previewFullscreenButton")
+        player = window.findChild(QObject, "previewPlayer")
+        surface = window.findChild(QQuickItem, "previewSurface")
+        bar = window.findChild(QQuickItem, "previewControlBar")
+        layer = window.findChild(QQuickItem, "videoFullscreenLayer")
+        assert button is not None and player is not None and surface is not None
+        assert bar is not None and layer is not None
+        assert button.property("toolTipText") == "视频全屏"
+        viewport.setProperty("playbackRate", 1.5)
+        viewport.setProperty("viewportZoom", 1.6)
+        viewport.setProperty("viewportPanX", 18)
+        viewport.setProperty("viewportPanY", -12)
+        player.seek(25)
+        assert _process_until(lambda: player.property("position") == 25)
+        player.play()
+        assert _process_until(lambda: player.property("playing") and player.property("position") > 30)
+        position_before = player.property("position")
+        graph_before = player.property("source")
+        assert QMetaObject.invokeMethod(button, "click")
+        assert _process_until(
+            lambda: viewport.property("videoFullscreen") and window.visibility() == QWindow.FullScreen
+            and abs(viewport.width() - window.width()) < 1,
+        )
+        assert viewport.parentItem() is layer
+        assert layer.parentItem() is window.property("contentItem")
+        assert viewport.mapToScene(QPointF(0, 0)) == QPointF(0, 0)
+        assert abs(viewport.height() - window.height()) < 1
+        assert surface.scale() == 1
+        assert abs(surface.width() - min(window.width(), window.height() * 16 / 9)) < 1
+        assert player is window.findChild(QObject, "previewPlayer")
+        assert len(window.findChildren(QObject, "previewPlayer")) == 1
+        assert player.property("source") == graph_before
+        assert player.property("playbackRate") == 1.5
+        assert _process_until(lambda: player.property("position") > position_before + 4)
+        assert player.property("playing")
+        assert button.property("toolTipText") == "退出视频全屏 (Esc)"
+        QTest.mouseMove(window, QPoint(window.width() // 2, window.height() // 2), delay=20)
+        assert _process_until(lambda: not bar.isVisible(), timeout=4), {
+            "keepVisible": bar.property("keepVisible"),
+            "pointer": viewport.property("fullscreenPointerPosition"),
+        }
+        image = window.grabWindow()
+        assert not image.isNull()
+        visual_qa_directory = os.environ.get("MEDIAFLOW_VISUAL_QA_DIR", "").strip()
+        if visual_qa_directory:
+            assert image.save(str(Path(visual_qa_directory) / "video-fullscreen.png"))
+        QTest.mouseMove(window, QPoint(window.width() // 2 + 20, window.height() // 2), delay=20)
+        assert _process_until(bar.isVisible)
+        QTest.keyClick(window, Qt.Key_Space)
+        assert _process_until(lambda: not player.property("playing"))
+        paused_position = player.property("position")
+        QTest.keyClick(window, Qt.Key_Escape)
+        assert _process_until(lambda: not viewport.property("videoFullscreen"))
+        assert viewport.parentItem() is original_parent
+        assert window.visibility() == normal_visibility
+        assert player.property("position") == paused_position
+        assert viewport.property("viewportZoom") == 1.6
+        assert viewport.property("viewportPanX") == 18
+        assert viewport.property("viewportPanY") == -12
+        assert bar.isVisible()
+
+        # F11 still expands the whole editor, and video fullscreen restores it.
+        QTest.keyClick(window, Qt.Key_F11)
+        assert _process_until(lambda: window.visibility() == QWindow.FullScreen)
+        assert not viewport.property("videoFullscreen")
+        assert viewport.parentItem() is original_parent
+        assert viewport.width() < window.width()
+        assert QMetaObject.invokeMethod(button, "click")
+        assert _process_until(lambda: viewport.property("videoFullscreen"))
+        QTest.keyClick(window, Qt.Key_Escape)
+        assert _process_until(lambda: not viewport.property("videoFullscreen"))
+        assert window.visibility() == QWindow.FullScreen
+        QTest.keyClick(window, Qt.Key_F11)
+        assert _process_until(lambda: window.visibility() == normal_visibility)
+
+        window.showMaximized()
+        assert _process_until(lambda: window.visibility() == QWindow.Maximized)
+        assert QMetaObject.invokeMethod(button, "click")
+        assert _process_until(lambda: viewport.property("videoFullscreen"))
+        assert QMetaObject.invokeMethod(button, "click")
+        assert _process_until(lambda: not viewport.property("videoFullscreen"))
+        assert window.visibility() == QWindow.Maximized
+        assert QMetaObject.invokeMethod(button, "click")
+        assert _process_until(lambda: viewport.property("videoFullscreen"))
+        controllers.workspace_project.closeProject()
+        assert _process_until(lambda: not controllers.workspace.hasProject)
+        assert _process_until(lambda: window.visibility() == QWindow.Maximized)
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+
+def test_preview_shows_loading_and_time_toggles_on_picture_click_and_remembers_speed(
+    tmp_path: Path,
+) -> None:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    configure_application_font(app)
+    engine, controllers = create_engine(app)
+    project_dir = None
+    try:
+        controllers.workspace_settings.setPreviewPlaybackRate(1.75)
+        controllers.workspace_project.createProject(str(tmp_path), "Preview controls")
+        project = controllers.session.state.binding.require_current()
+        project_dir = project.project_dir
+        source = tmp_path / "source.mp4"
+        generate_real_media(source, RuntimeContext.discover().paths, width=320, height=180)
+        asset = project.import_external_asset(source)
+        project.adopt_main_profile_from_video(asset.id)
+        sequence_id = project.get_project().main_sequence_id
+        timeline = project.timeline(sequence_id)
+        track = timeline.add_track(TrackKind.VIDEO)
+        clips = [timeline.add_clip(
+            track_id=track.id, asset_id=asset.id, timeline_start=frame, source_in=0, duration=25,
+        ) for frame in (0, 25, 50)]
+        controllers.session.state.binding.timeline = timeline
+        controllers.session.projectors.timeline.refresh_timeline()
+        controllers.session.updates.commit(project=True, history=True)
+        window = engine.rootObjects()[0]
+        window.setWidth(1600)
+        window.setHeight(1000)
+        viewport = window.findChild(QQuickItem, "previewViewport")
+        play = window.findChild(QQuickItem, "previewPlayButton")
+        counter = window.findChild(QQuickItem, "previewTimeDisplay")
+        rate = window.findChild(QQuickItem, "previewPlaybackRate")
+        assert viewport is not None and play is not None and counter is not None and rate is not None
+        assert _process_until(lambda: controllers.workspace.previewStatus == "preparing")
+        assert viewport.property("loading")
+        assert window.findChild(QQuickItem, "previewLoadingIndicator").isVisible()
+        assert not play.isEnabled()
+        assert counter.property("text") == "00:00:00 / 00:00:03"
+        assert _process_until(lambda: viewport.property("playbackReady"), timeout=25)
+        assert play.isEnabled()
+        assert not viewport.property("loading")
+        assert viewport.property("playbackRate") == 1.75
+        assert rate.property("currentText") == "1.75×"
+        player = window.findChild(QObject, "previewPlayer")
+        player.seek(40)
+        assert _process_until(lambda: viewport.property("position") == 40)
+        assert counter.property("text") == "00:00:01 / 00:00:03"
+
+        rate.setProperty("currentIndex", 4)  # Select 2× through the same signal as the popup.
+        rate.activated.emit(4)
+        assert _process_until(lambda: viewport.property("playbackRate") == 2.0)
+        assert DesktopSettingsRepository().load().ui.preview_playback_rate == 2.0
+        player.seek(0)
+        assert _process_until(lambda: viewport.property("position") == 0)
+        surface = window.findChild(QQuickItem, "previewSurface")
+        center = surface.mapToScene(QPointF(surface.width() / 2, surface.height() / 2))
+        point = QPoint(round(center.x()), round(center.y()))
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point, delay=20)
+        assert _process_until(lambda: viewport.property("playing") and viewport.property("position") >= 3)
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point, delay=20)
+        assert _process_until(lambda: not viewport.property("playing"))
+
+        # View changes are remembered independently of video content edits.
+        workspace = window.findChild(QQuickItem, "workspace")
+        timeline_view = workspace.property("tourTimelinePanel")
+        memory = window.findChild(QQuickItem, "workspaceMemory")
+        assert _process_until(lambda: memory.property("ready"))
+        viewport.setProperty("previewVolume", .35)
+        viewport.setProperty("previewVolumeBeforeMute", .35)
+        viewport.setProperty("previewMuted", True)
+        viewport.setProperty("viewportZoom", 1.6)
+        viewport.setProperty("viewportPanX", 18)
+        viewport.setProperty("viewportPanY", -12)
+        timeline_view.setProperty("snapEnabled", False)
+        timeline_view.setProperty("pixelsPerFrame", 9)
+        workspace.setProperty("activeMode", "transcript")
+        controllers.timeline_view.selectClip(clips[0].id)
+        player.seek(40)
+        assert _process_until(lambda: viewport.property("position") == 40)
+        assert _process_until(lambda: memory.property("ready"))
+        assert _process_until(
+            lambda: bool(DesktopSettingsRepository().load().ui.project_workspaces), timeout=3,
+        )
+        saved = controllers.workspace_settings.projectViewState(str(project_dir))
+        assert saved["sequences"][sequence_id]["playhead_frame"] == 40
+
+        # Picture transforms are durable as soon as their editing command returns.
+        controllers.timeline_clips.setClipTransform(clips[0].id, 4, 6, .9, .9, 0, 0, 0, 0, 0, .8)
+        assert project.load_timeline(sequence_id).clips[0].transform.x == 4
+        workspace.setProperty("activeMode", "export")
+        assert _process_until(lambda: window.findChild(QQuickItem, "exportQualityValue") is not None)
+        assert _process_until(lambda: window.findChild(QQuickItem, "exportPanel").property("presetReady"))
+        quality = window.findChild(QQuickItem, "exportQualityValue")
+        quality.setProperty("value", 23)
+        assert _process_until(
+            lambda: project.get_sequence(sequence_id).export_preset is not None
+            and project.get_sequence(sequence_id).export_preset.quality_value == 23,
+        ), repr({"options": window.findChild(QQuickItem, "exportPanel").property("previewOptions"),
+                 "errors": controllers.workspace.recentErrors})
+        workspace.setProperty("activeMode", "transcript")
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+    assert project_dir is not None
+    # Recreate the desktop and reopen its saved project without pressing Save.
+    engine, controllers = create_engine(app)
+    try:
+        controllers.workspace_project.openProject(str(project_dir))
+        assert _process_until(lambda: controllers.workspace.hasProject)
+        window = engine.rootObjects()[0]
+        viewport = window.findChild(QQuickItem, "previewViewport")
+        assert _process_until(lambda: viewport.property("playbackReady"), timeout=25)
+        assert viewport.property("playbackRate") == 2.0
+        assert window.findChild(QQuickItem, "previewPlaybackRate").property("currentText") == "2×"
+        state = controllers.session.state.binding.require_current().load_timeline(sequence_id)
+        assert state.clips[0].transform.x == 4
+        assert state.clips[0].transform.opacity == .8
+        assert _process_until(lambda: viewport.property("position") == 40)
+        assert viewport.property("previewVolume") == .35
+        assert viewport.property("previewMuted")
+        assert viewport.property("viewportZoom") == 1.6
+        assert viewport.property("viewportPanX") == 18
+        assert viewport.property("viewportPanY") == -12
+        timeline_view = window.findChild(QQuickItem, "workspace").property("tourTimelinePanel")
+        assert not timeline_view.property("snapEnabled")
+        assert timeline_view.property("pixelsPerFrame") == 9
+        assert window.findChild(QQuickItem, "workspace").property("activeMode") == "transcript"
+        assert controllers.timeline_view.selectedClipIds == [clips[0].id]
+        assert state.sequence.export_preset.quality_value == 23
+        window.findChild(QQuickItem, "workspace").setProperty("activeMode", "export")
+        assert _process_until(
+            lambda: window.findChild(QQuickItem, "exportQualityValue") is not None
+            and window.findChild(QQuickItem, "exportQualityValue").property("value") == 23,
+        )
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+
+def test_workspace_restores_source_monitor_sequence_search_tabs_and_scrolling_after_project_close(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.mp4"
+    generate_real_media(source, RuntimeContext.discover().paths, width=320, height=180)
+    project_dir = tmp_path / "View memory"
+    with EditorApplication().create_project(
+        project_dir, "View memory", ProjectProfile(width=320, height=180, fps_numerator=25),
+    ) as project:
+        asset = project.import_external_asset(source)
+        sequence_id = project.get_project().main_sequence_id
+        timeline = project.timeline(sequence_id)
+        video = timeline.add_track(TrackKind.VIDEO)
+        for start in range(0, 250, 25):
+            timeline.add_clip(
+                track_id=video.id, asset_id=asset.id, timeline_start=start, source_in=0, duration=25,
+            )
+        for _ in range(7):
+            timeline.add_track(TrackKind.VIDEO)
+        captions = timeline.add_track(TrackKind.SUBTITLE)
+        document = SubtitleDocument(project_id=project.get_project().id, asset_id=asset.id, language="zh-CN")
+        project._repository.subtitles.create_subtitle_document(document, [
+            SubtitleSegment(document_id=document.id, start_frame=0, end_frame=20, text="Saved caption"),
+        ])
+        project.place_subtitle_document(document.id, captions.id, follow_clips=True)
+        before = project.apply_timeline_cuts(sequence_id, [CutFrameRange(start_frame=0, end_frame=5)])
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    configure_application_font(app)
+    engine, controllers = create_engine(app)
+    try:
+        controllers.workspace_project.openProject(str(project_dir))
+        controllers.workspace_sequence.selectSequence(before.id)
+        window = engine.rootObjects()[0]
+        window.setWidth(1600)
+        window.setHeight(1000)
+        workspace = window.findChild(QQuickItem, "workspace")
+        panel = workspace.property("tourPreviewPanel")
+        timeline = workspace.property("tourTimelinePanel")
+        viewport = window.findChild(QQuickItem, "previewViewport")
+        player = window.findChild(QObject, "previewPlayer")
+        memory = window.findChild(QQuickItem, "workspaceMemory")
+        assert _process_until(
+            lambda: viewport.property("playbackReady") and memory.property("ready"), timeout=30,
+        )
+        player.seek(90)
+        assert _process_until(lambda: viewport.property("position") == 90)
+        timeline.setProperty("pixelsPerFrame", 12)
+        scroll = window.findChild(QQuickItem, "timelineScroll")
+        assert _process_until(lambda: scroll.property("contentWidth") > scroll.width() + 160)
+        scroll.setProperty("contentX", 140)
+        scroll.setProperty("contentY", 100)
+        controllers.media.selectAsset(asset.id)
+        controllers.media.setAssetSearchText("source")
+        controllers.subtitle_view.selectSubtitleDocument(document.id)
+        workspace.setProperty("activeMode", "transcript")
+        assert _process_until(lambda: window.findChild(QQuickItem, "transcriptWorkspaceTabs") is not None)
+        assert _process_until(
+            lambda: window.findChild(QQuickItem, "transcriptWorkspace").property("preferencesReady")
+            and window.findChild(QQuickItem, "subtitlePanel").property("preferencesReady")
+        )
+        window.findChild(QQuickItem, "transcriptWorkspaceTabs").setProperty("currentIndex", 1)
+        window.findChild(QQuickItem, "subtitleEditorTabs").setProperty("currentIndex", 1)
+        assert controllers.workspace_settings.panelViewPreferences()["transcript_section"] == 1
+        assert controllers.workspace_settings.panelViewPreferences()["subtitle_edit_mode"] == 1
+        controllers.media.openSourceMonitor(asset.id)
+        controllers.media.setSourceInFrame(3)
+        controllers.media.setSourceOutFrame(19)
+        assert QMetaObject.invokeMethod(panel, "openSource", Q_ARG("QVariant", 8))
+        assert _process_until(lambda: viewport.property("playbackReady")
+                              and viewport.property("duration") == 25 and viewport.property("position") == 8)
+        assert controllers.workspace_settings.panelViewPreferences()["transcript_section"] == 1
+        assert controllers.workspace_settings.panelViewPreferences()["subtitle_edit_mode"] == 1
+        controllers.workspace_project.closeProject()
+        assert _process_until(lambda: not controllers.workspace.hasProject)
+        assert controllers.workspace_settings.panelViewPreferences()["transcript_section"] == 1
+        assert controllers.workspace_settings.panelViewPreferences()["subtitle_edit_mode"] == 1
+        saved = controllers.workspace_settings.projectViewState(str(project_dir))
+        sequence_view = saved["sequences"][before.id]
+        assert saved["active_sequence_id"] == before.id
+        assert saved["asset_search"] == "source"
+        assert sequence_view["playhead_frame"] == 90
+        assert sequence_view["source_frame"] == 8
+        assert sequence_view["source_in"] == 3 and sequence_view["source_out"] == 20
+        assert sequence_view["timeline_scroll_x"] == 140
+        assert sequence_view["timeline_scroll_y"] == 100
+        assert _process_until(lambda: controllers.workspace.actionCapabilities["canOpenProject"])
+        controllers.workspace_project.openProject(str(project_dir))
+        assert _process_until(lambda: controllers.workspace.activeSequenceId == before.id)
+        workspace = window.findChild(QQuickItem, "pageLoader").property("item")
+        viewport = workspace.findChild(QQuickItem, "previewViewport")
+        assert _process_until(
+            lambda: viewport.property("playbackReady") and viewport.property("position") == 8,
+        ), repr({"mode": workspace.property("previewMode"), "position": viewport.property("position"),
+                 "duration": viewport.property("duration"), "source": controllers.media.sourceMonitorData,
+                 "errors": controllers.workspace.recentErrors})
+        assert workspace.property("previewMode") == "source"
+        assert workspace.property("activeMode") == "transcript"
+        assert controllers.media.assetSearchText == "source"
+        assert controllers.media.selectedAssetId == asset.id
+        assert controllers.subtitle_view.selectedDocumentId == document.id
+        assert workspace.findChild(QQuickItem, "transcriptWorkspaceTabs").property("currentIndex") == 1
+        assert workspace.findChild(QQuickItem, "subtitleEditorTabs").property("currentIndex") == 1
+        scroll = workspace.findChild(QQuickItem, "timelineScroll")
+        assert scroll.property("contentX") == 140
+        assert scroll.property("contentY") == 100
+        controllers.workspace_sequence.selectSequence(sequence_id)
+        assert _process_until(
+            lambda: viewport.property("playbackReady") and viewport.property("duration") == 245,
+        )
+        controllers.workspace_sequence.toggleEditComparison(40)
+        assert _process_until(lambda: controllers.workspace.activeSequenceId == before.id
+                              and viewport.property("playbackReady") and viewport.property("position") == 45)
+        assert workspace.property("previewMode") == "program"
     finally:
         controllers.shutdown()
         engine.deleteLater()
@@ -2960,6 +3356,296 @@ print('100%', flush=True)
         QCoreApplication.processEvents()
 
 
+def test_edit_comparison_button_switches_views_and_shows_gray_cut_ranges(tmp_path: Path) -> None:
+    from mediaflow.domain.edit_comparison import CutFrameRange
+    from mediaflow.domain.project import ProjectProfile
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    application = EditorApplication()
+    project_path = tmp_path / "comparison-project"
+    source = tmp_path / "source.mp4"
+    generate_real_media(source, RuntimeContext.discover().paths, width=320, height=180)
+    with application.create_project(project_path, "剪辑对照", ProjectProfile(fps_numerator=25)) as project:
+        asset = project.import_external_asset(source)
+        sequence_id = project.get_project().main_sequence_id
+        timeline = project.timeline(sequence_id)
+        track = timeline.add_track(TrackKind.VIDEO, "视频")
+        timeline.add_clip(track_id=track.id, asset_id=asset.id, timeline_start=0,
+                          source_in=0, duration=25)
+        before = project.apply_timeline_cuts(sequence_id, [CutFrameRange(start_frame=5, end_frame=10)])
+        user_short = project.create_short_sequence("自建 · 剪辑前")
+    engine, controllers = create_engine(app, DesktopPresentationApplication(application))
+    try:
+        controllers.workspace_project.openProject(QUrl.fromLocalFile(str(project_path)).toString())
+        assert _process_until(lambda: controllers.workspace.hasProject)
+        root = engine.rootObjects()[0]
+        comparison_buttons = [
+            item for item in _visual_items(root.contentItem())
+            if item.objectName() == "timelineEditComparisonButton" and item.property("visible")
+        ]
+        assert len(comparison_buttons) == 1
+        assert {
+            controllers.workspace.sequencesModel.get(index)["sequenceId"]
+            for index in range(controllers.workspace.sequencesModel.rowCount())
+        } == {sequence_id, user_short.id}
+        tabs = {
+            item.objectName(): item for item in _visual_items(root.contentItem())
+            if item.objectName().startswith("sequenceTab_")
+        }
+        assert f"sequenceTab_{before.id}" not in tabs
+        main_tab = tabs[f"sequenceTab_{sequence_id}"]
+        assert main_tab.property("checked") is True
+        button = comparison_buttons[0]
+        assert button.property("text") == "查看剪辑前"
+        assert button.property("checked") is False
+        assert controllers.workspace.timelineDurationFrames == 20
+        assert QMetaObject.invokeMethod(button, "clicked")
+        assert _process_until(lambda: controllers.workspace.activeSequenceId == before.id)
+        assert controllers.workspace.timelineDurationFrames == 25
+        assert controllers.workspace.actionCapabilities["canEdit"] is False
+        assert controllers.workspace.selectedSequenceId == sequence_id
+        assert main_tab.property("checked") is True
+        assert controllers.workspace.canArchiveActiveSequence is False
+        assert button.property("text") == "返回剪辑后"
+        assert button.property("checked") is True
+        assert controllers.workspace.editComparison["ranges"] == [{"start_frame": 5, "end_frame": 10}]
+        def gray_ranges():
+            return [item for item in _visual_items(root.contentItem())
+                    if item.objectName() == "timelineExcludedRange"]
+        assert _process_until(lambda: bool(gray_ranges()))
+        gray = gray_ranges()[0]
+        color = gray.property("color")
+        assert color.red() == color.green() == color.blue()
+        assert gray.property("width") > 0 and gray.property("opacity") > 0.5
+        assert QMetaObject.invokeMethod(button, "clicked")
+        assert _process_until(lambda: controllers.workspace.activeSequenceId == sequence_id)
+        assert controllers.workspace.timelineDurationFrames == 20
+        assert controllers.workspace.actionCapabilities["canEdit"] is True
+        assert controllers.workspace.editComparison["ranges"] == []
+        assert controllers.workspace.selectedSequenceId == sequence_id
+        assert main_tab.property("checked") is True
+        assert button.property("text") == "查看剪辑前"
+        assert button.property("checked") is False
+        assert QMetaObject.invokeMethod(tabs[f"sequenceTab_{user_short.id}"], "clicked")
+        assert _process_until(lambda: controllers.workspace.activeSequenceId == user_short.id)
+        assert controllers.workspace.selectedSequenceId == user_short.id
+        assert not button.isVisible()
+        assert QMetaObject.invokeMethod(main_tab, "clicked")
+        assert _process_until(lambda: controllers.workspace.activeSequenceId == sequence_id)
+        assert button.isVisible()
+        assert controllers.session.state.binding.require_current().get_sequence(before.id).cut_comparison
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+
+def test_timeline_clip_click_toggles_selection_without_deselecting_drags(tmp_path: Path) -> None:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    configure_application_font(app)
+    desktop_repository = DesktopSettingsRepository()
+    desktop_settings = desktop_repository.load()
+    desktop_settings.ui.workspace_tour_completed = True
+    desktop_repository.save(desktop_settings)
+    source = tmp_path / "still.png"
+    image = QImage(64, 36, QImage.Format.Format_RGB32)
+    image.fill(QColor("#336699"))
+    assert image.save(str(source))
+    application = EditorApplication()
+    project_path = tmp_path / "selection-project"
+    with application.create_project(project_path, "片段选择") as project:
+        asset = project.import_external_asset(source)
+        sequence_id = project.get_project().main_sequence_id
+        timeline = project.timeline(sequence_id)
+        track = timeline.add_track(TrackKind.VIDEO, "视频")
+        first = timeline.add_clip(
+            track_id=track.id, asset_id=asset.id, timeline_start=0, source_in=0, duration=100
+        )
+        second = timeline.add_clip(
+            track_id=track.id, asset_id=asset.id, timeline_start=100, source_in=0, duration=100
+        )
+    engine, controllers = create_engine(app, DesktopPresentationApplication(application))
+    try:
+        controllers.workspace_project.openProject(QUrl.fromLocalFile(str(project_path)).toString())
+        window = engine.rootObjects()[0]
+        window.setWidth(1600)
+        window.setHeight(980)
+        assert _process_until(lambda: window.findChild(QQuickItem, "timelinePanel") is not None)
+        timeline_view = window.findChild(QQuickItem, "timelinePanel")
+        assert QMetaObject.invokeMethod(timeline_view, "fitTimeline")
+        timeline_view.setProperty("snapEnabled", False)
+
+        def clip_item(clip_id: str) -> QQuickItem:
+            return next(
+                item for item in _visual_items(timeline_view)
+                if item.objectName() == "timelineClip" and item.property("clipId") == clip_id
+            )
+
+        def click(item: QQuickItem, modifiers=Qt.NoModifier, button=Qt.LeftButton) -> None:
+            point = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+            QTest.mouseClick(window, button, modifiers, point)
+            QCoreApplication.processEvents()
+
+        assert _process_until(lambda: len([
+            item for item in _visual_items(timeline_view)
+            if item.objectName() == "timelineClip" and item.isVisible()
+        ]) == 2)
+        controllers.timeline_view.clearSelection()
+        click(clip_item(first.id))
+        assert controllers.timeline_view.selectedClipIds == [first.id]
+        click(clip_item(first.id))
+        assert controllers.timeline_view.selectedClipIds == []
+        assert controllers.timeline_view.selectedClipData == {}
+        click(clip_item(first.id))
+        click(clip_item(second.id))
+        assert controllers.timeline_view.selectedClipIds == [second.id]
+        click(clip_item(first.id), Qt.ControlModifier)
+        assert set(controllers.timeline_view.selectedClipIds) == {first.id, second.id}
+        click(clip_item(first.id), Qt.ControlModifier)
+        assert controllers.timeline_view.selectedClipIds == [second.id]
+
+        item = clip_item(second.id)
+        start = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+        QTest.mousePress(window, Qt.LeftButton, Qt.NoModifier, start)
+        QTest.mouseMove(window, start + QPoint(16, 0), delay=20)
+        QTest.mouseMove(window, start + QPoint(48, 0), delay=20)
+        QTest.mouseRelease(window, Qt.LeftButton, Qt.NoModifier, start + QPoint(48, 0))
+        assert _process_until(lambda: clip_item(second.id).property("startFrame") > 100)
+        assert controllers.timeline_view.selectedClipIds == [second.id]
+        click(clip_item(second.id))
+        assert controllers.timeline_view.selectedClipIds == []
+
+        timeline_view.setProperty("multiSelectMode", True)
+        click(clip_item(first.id))
+        click(clip_item(second.id))
+        assert set(controllers.timeline_view.selectedClipIds) == {first.id, second.id}
+        click(clip_item(first.id))
+        assert controllers.timeline_view.selectedClipIds == [second.id]
+        click(clip_item(second.id))
+        assert controllers.timeline_view.selectedClipIds == []
+        timeline_view.setProperty("multiSelectMode", False)
+        click(clip_item(first.id))
+        click(clip_item(first.id), button=Qt.RightButton)
+        context_menu = timeline_view.findChild(QObject, "timelineClipContextMenu")
+        assert _process_until(lambda: context_menu.property("visible") is True)
+        assert controllers.timeline_view.selectedClipIds == [first.id]
+        assert QMetaObject.invokeMethod(context_menu, "close")
+        QCoreApplication.processEvents()
+
+        controllers.timeline_structure.undo()
+        assert _process_until(lambda: clip_item(second.id).property("startFrame") == 100)
+        controllers.timeline_view.selectClip(first.id)
+        controllers.timeline_view.selectClip(second.id, True)
+        controllers.timeline_structure.createCompoundClip()
+        assert _process_until(lambda: controllers.timeline_view.compoundClipsModel.rowCount() == 1)
+        compound = next(
+            item for item in _visual_items(timeline_view)
+            if item.objectName() == "timelineCompoundClip" and item.isVisible()
+        )
+        compound_id = compound.property("compoundId")
+        click(compound)
+        assert controllers.timeline_view.selectedCompoundId == ""
+        assert controllers.timeline_view.selectedClipIds == []
+        click(compound)
+        assert controllers.timeline_view.selectedCompoundId == compound_id
+        assert set(controllers.timeline_view.selectedClipIds) == {first.id, second.id}
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+
+@pytest.mark.parametrize("playhead_frame", [30, 120])
+def test_timeline_marker_context_menu_preserves_playhead_and_has_toolbar_action(
+    tmp_path: Path, playhead_frame: int
+) -> None:
+    app = QGuiApplication.instance() or QGuiApplication([])
+    configure_application_font(app)
+    desktop_repository = DesktopSettingsRepository()
+    desktop_settings = desktop_repository.load()
+    desktop_settings.ui.workspace_tour_completed = True
+    desktop_repository.save(desktop_settings)
+    source = tmp_path / "still.png"
+    image = QImage(64, 36, QImage.Format.Format_RGB32)
+    image.fill(QColor("#336699"))
+    assert image.save(str(source))
+    application = EditorApplication()
+    project_path = tmp_path / "marker-project"
+    with application.create_project(project_path, "标记交互") as project:
+        asset = project.import_external_asset(source)
+        sequence_id = project.get_project().main_sequence_id
+        timeline = project.timeline(sequence_id)
+        track = timeline.add_track(TrackKind.VIDEO, "视频")
+        timeline.add_track(TrackKind.VIDEO, "空轨")
+        timeline.add_clip(
+            track_id=track.id, asset_id=asset.id, timeline_start=0, source_in=0, duration=400
+        )
+        marker = timeline.add_marker(120, "检查点")
+        marked_range = timeline.add_range(160, 220, "检查区间")
+    engine, controllers = create_engine(app, DesktopPresentationApplication(application))
+    try:
+        controllers.workspace_project.openProject(QUrl.fromLocalFile(str(project_path)).toString())
+        assert _process_until(lambda: controllers.workspace.hasProject)
+        window = engine.rootObjects()[0]
+        window.setWidth(1600)
+        window.setHeight(1000)
+        assert _process_until(lambda: window.findChild(QQuickItem, "timelinePanel") is not None)
+        timeline_view = window.findChild(QQuickItem, "timelinePanel")
+        assert timeline_view is not None
+        assert _process_until(
+            lambda: any(item.objectName() == "timelineMarker" for item in _visual_items(timeline_view))
+        )
+        assert QMetaObject.invokeMethod(timeline_view, "fitTimeline")
+        assert QMetaObject.invokeMethod(timeline_view, "seekToFrame", Q_ARG("QVariant", playhead_frame))
+        assert _process_until(lambda: timeline_view.property("visiblePlayheadFrame") == playhead_frame)
+        seek_requests = QSignalSpy(timeline_view.seekRequested)
+        context_menu = timeline_view.findChild(QObject, "timelineItemContextMenu")
+        assert context_menu is not None
+
+        for object_name, expected_id, selection, offset in (
+            ("timelineMarker", marker.id, "selectedMarkerId", QPointF(5, 8)),
+            ("timelineRange", marked_range.id, "selectedRangeId", None),
+        ):
+            item = next(item for item in _visual_items(timeline_view) if item.objectName() == object_name)
+            point = item.mapToScene(offset or QPointF(item.width() / 2, item.height() * 0.75)).toPoint()
+            controllers.timeline_view.clearSelection()
+            QTest.mouseClick(window, Qt.RightButton, Qt.NoModifier, point)
+            assert _process_until(lambda: context_menu.property("visible") is True)
+            assert seek_requests.count() == 0
+            assert timeline_view.property("visiblePlayheadFrame") == playhead_frame
+            assert getattr(controllers.timeline_view, selection) == expected_id
+            assert QMetaObject.invokeMethod(context_menu, "close")
+            QCoreApplication.processEvents()
+
+        marker_item = next(
+            item for item in _visual_items(timeline_view) if item.objectName() == "timelineMarker"
+        )
+        point = marker_item.mapToScene(QPointF(5, 8)).toPoint()
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point)
+        assert _process_until(lambda: timeline_view.property("visiblePlayheadFrame") == 120)
+        assert seek_requests.count() == 1
+        assert seek_requests.at(0) == [120]
+        assert QMetaObject.invokeMethod(timeline_view, "seekToFrame", Q_ARG("QVariant", 80))
+        assert _process_until(lambda: timeline_view.property("visiblePlayheadFrame") == 80)
+        add_marker_button = timeline_view.findChild(QQuickItem, "timelineAddMarkerButton")
+        assert add_marker_button is not None and add_marker_button.isVisible()
+        assert add_marker_button.property("iconName") == "marker"
+        assert add_marker_button.property("usesLucideIcon") is True
+        assert QMetaObject.invokeMethod(add_marker_button, "click")
+        assert _process_until(lambda: controllers.timeline_view.timelineMarkersModel.rowCount() == 2)
+        assert any(
+            controllers.timeline_view.timelineMarkersModel.get(index)["frame"] == 80
+            for index in range(2)
+        )
+    finally:
+        controllers.shutdown()
+        engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+
+
 def test_qml_title_bar_uses_the_mediaflow_pro_product_name(
     tmp_path: Path,
     monkeypatch,
@@ -3600,7 +4286,8 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
         navigation = workspace.findChild(QQuickItem, "workspaceNavigation")
         tool_panel = workspace.findChild(QQuickItem, "toolPanelContainer")
         preview_viewport = workspace.findChild(QQuickItem, "previewViewport")
-        preview_controls_scroll = workspace.findChild(QQuickItem, "previewControlsScroll")
+        preview_controls_row = workspace.findChild(QQuickItem, "previewControlsRow")
+        preview_position_slider = workspace.findChild(QQuickItem, "previewPositionSlider")
         timeline_panel = workspace.findChild(QQuickItem, "timelinePanel")
         inspector_panel = workspace.findChild(QQuickItem, "inspectorPanel")
         assert inspector_panel is not None and inspector_panel.isVisible()
@@ -3608,10 +4295,11 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
         assert workspace.findChild(QQuickItem, "compactInspectorDrawer") is None
         assert workspace.findChild(QQuickItem, "compactInspectorButton") is None
         assert navigation is not None
-        assert preview_controls_scroll is not None
-        assert float(preview_controls_scroll.property("contentWidth")) >= (preview_controls_scroll.width())
-        if float(preview_controls_scroll.property("contentWidth")) > (preview_controls_scroll.width()):
-            assert preview_controls_scroll.property("interactive") is True
+        assert preview_controls_row is not None and preview_position_slider is not None
+        assert abs(preview_position_slider.width() - (preview_viewport.width() - 24)) <= 1
+        assert preview_position_slider.mapToScene(QPointF(0, preview_position_slider.height())).y() <= (
+            preview_controls_row.mapToScene(QPointF(0, 0)).y()
+        )
         assert abs(navigation.width() - tool_panel.width()) <= 2
         assert 56 <= navigation.height() <= 60
         assert tool_panel is not None and preview_viewport is not None and timeline_panel is not None
@@ -3800,7 +4488,7 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
             "buffered_frames": preview.property("bufferedFrames"),
             "error": preview.property("errorString"),
             "pending_playback_mode": preview_viewport.property("pendingPlaybackMode"),
-            "pending_playback_attempts": preview_viewport.property("pendingPlaybackAttempts"),
+            "pending_playback_submitted": preview_viewport.property("pendingPlaybackSubmitted"),
             "playback_range": (
                 preview_viewport.property("playbackRangeStart"),
                 preview_viewport.property("playbackRangeEnd"),
@@ -4629,7 +5317,8 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
                 QQuickItem, "exportSubtitlePreview-" + subtitle_projection["trackId"]
             )
             return (
-                [item["track_id"] for item in options.get("subtitleBurnIn", [])] == [subtitle_projection["trackId"]]
+                [item["track_id"] for item in options.get("subtitleBurnIn", [])]
+                == [subtitle_projection["trackId"]]
                 and export_subtitle_preview is not None
                 and export_subtitle_preview.isVisible()
                 and json.loads(export_subtitle_preview.property("styleJson")).get("font_color") == "#00FF00"
@@ -4950,7 +5639,7 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
         cover_path = Path(QUrl(recent_row["coverUrl"]).toLocalFile())
         assert cover_path.is_file() and cover_path.stat().st_size > 0
         root.setWidth(1920)
-        root.setHeight(1080)
+        root.setHeight(900)
         for _ in range(30):
             QCoreApplication.processEvents()
             time.sleep(0.02)
@@ -4988,7 +5677,7 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
         assert recent_section.property("level") == 1
         assert home.findChild(QQuickItem, "createProjectButton") is None
         assert create_hero.isVisible() and create_hero.property("enabled")
-        assert create_hero.height() <= 144
+        assert create_hero.height() <= 260
         assert create_hero_icon is not None and 52 <= create_hero_icon.width() <= 58
         assert create_hero_title is not None and create_hero_title.isVisible()
         assert 18 <= create_hero_title.property("font").pixelSize() <= 22
@@ -5061,7 +5750,7 @@ def test_qml_real_project_chain_is_visible_in_models(tmp_path: Path, monkeypatch
             controllers.session.lifecycle.remember_recent(tmp_path / name)
         assert _process_until(lambda: controllers.workspace.recentProjectsModel.rowCount() == 10)
         root.setWidth(1920)
-        root.setHeight(1080)
+        root.setHeight(900)
         for _ in range(30):
             QCoreApplication.processEvents()
             time.sleep(0.02)

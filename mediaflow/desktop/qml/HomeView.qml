@@ -205,15 +205,19 @@ Rectangle {
                 }
             }
 
-            ColumnLayout {
+            RowLayout {
+                id: homeActions
+                objectName: "homeActions"
                 Layout.fillWidth: true
-                spacing: 18
+                Layout.preferredHeight: homeSideActions.implicitHeight
+                spacing: 14
 
                 AbstractButton {
                     id: createHero
                     objectName: "homeCreateHero"
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 132
+                    Layout.preferredWidth: homeActions.width * 0.58
+                    Layout.fillHeight: true
                     padding: 0
                     hoverEnabled: true
                     focusPolicy: Qt.StrongFocus
@@ -302,17 +306,22 @@ Rectangle {
                     }
                 }
 
-                RowLayout {
+                ColumnLayout {
+                    id: homeSideActions
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 126
-                    spacing: 14
+                    Layout.preferredWidth: homeActions.width * 0.42
+                    Layout.minimumWidth: 520
+                    Layout.maximumWidth: 760
+                    Layout.fillHeight: true
+                    spacing: 12
 
                     Panel {
+                        objectName: "homeQuickStartPanel"
                         Layout.fillWidth: true
-                        Layout.preferredWidth: 700
-                        Layout.fillHeight: true
+                        implicitHeight: Math.max(104, quickStartContent.implicitHeight + 32)
                         level: 1
                         ColumnLayout {
+                            id: quickStartContent
                             anchors.fill: parent
                             anchors.margins: 16
                             spacing: 9
@@ -371,11 +380,12 @@ Rectangle {
                     }
 
                     Panel {
+                        objectName: "homeOpenPanel"
                         Layout.fillWidth: true
-                        Layout.preferredWidth: 320
-                        Layout.fillHeight: true
+                        implicitHeight: Math.max(116, openProjectContent.implicitHeight + 32)
                         level: 1
                         ColumnLayout {
+                            id: openProjectContent
                             anchors.fill: parent
                             anchors.margins: 16
                             spacing: 8
@@ -392,12 +402,12 @@ Rectangle {
                                 font.pixelSize: Theme.fontSizeCaption
                                 wrapMode: Text.WordWrap
                             }
-                            Item { Layout.fillHeight: true }
                             RowLayout {
                                 Layout.fillWidth: true
                                 AppButton {
                                     objectName: "createSampleProjectButton"
                                     Layout.fillWidth: true
+                                    outlined: true
                                     text: qsTr("体验示例")
                                     enabled: mediaflow.workspaceViewController.actionCapabilities.canCreateProject
                                     onClicked: mediaflow.workspaceProjectController.createSampleProject()
@@ -405,6 +415,7 @@ Rectangle {
                                 AppButton {
                                     objectName: "openExistingProjectButton"
                                     Layout.fillWidth: true
+                                    outlined: true
                                     text: qsTr("打开项目")
                                     enabled: mediaflow.workspaceViewController.actionCapabilities.canOpenProject
                                     onClicked: openFolderDialog.open()
@@ -419,7 +430,8 @@ Rectangle {
             id: recentSection
             objectName: "homeRecentSection"
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.max(380, root.height - 458)
+            Layout.preferredHeight: Math.max(320, homeScroll.height - homeContent.y
+                - homeActions.y - homeActions.height - homeContent.spacing - 36)
             level: 1
             color: Theme.transparent
             border.color: Theme.transparent
@@ -473,41 +485,6 @@ Rectangle {
                     }
                 }
 
-                Rectangle {
-                    id: projectHealth
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 36
-                    visible: mediaflow.workspaceViewController.homeSummary.runningTaskCount > 0
-                        || mediaflow.workspaceViewController.homeSummary.failedTaskCount > 0
-                        || mediaflow.workspaceViewController.homeSummary.offlineAssetCount > 0
-                        || mediaflow.workspaceViewController.homeSummary.pendingWorkflowCount > 0
-                    radius: Theme.radius
-                    color: Theme.surface
-                    border.color: mediaflow.workspaceViewController.homeSummary.failedTaskCount > 0
-                        || mediaflow.workspaceViewController.homeSummary.offlineAssetCount > 0
-                        ? Theme.warning : Theme.borderSubtle
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 14
-                        anchors.rightMargin: 14
-                        spacing: 12
-                        Rectangle {
-                            width: 6
-                            height: 6
-                            radius: 3
-                            color: mediaflow.workspaceViewController.homeSummary.failedTaskCount > 0
-                                || mediaflow.workspaceViewController.homeSummary.offlineAssetCount > 0
-                                ? Theme.warning : Theme.accentHover
-                        }
-                        Text { text: qsTr("任务与提醒"); color: Theme.text; font.pixelSize: Theme.fontSizeBodySmall; font.weight: Font.DemiBold }
-                        Text { text: qsTr("运行 %1").arg(mediaflow.workspaceViewController.homeSummary.runningTaskCount); color: Theme.accentHover }
-                        Text { text: qsTr("失败 %1").arg(mediaflow.workspaceViewController.homeSummary.failedTaskCount); color: mediaflow.workspaceViewController.homeSummary.failedTaskCount > 0 ? Theme.danger : Theme.textMuted }
-                        Text { text: qsTr("离线素材 %1").arg(mediaflow.workspaceViewController.homeSummary.offlineAssetCount); color: mediaflow.workspaceViewController.homeSummary.offlineAssetCount > 0 ? Theme.warning : Theme.textMuted }
-                        Text { text: qsTr("待确认 %1").arg(mediaflow.workspaceViewController.homeSummary.pendingWorkflowCount); color: Theme.textMuted }
-                        Item { Layout.fillWidth: true }
-                    }
-                }
-
                 GridView {
                     id: recentList
                     objectName: "recentProjectGrid"
@@ -529,27 +506,10 @@ Rectangle {
                         required property string path
                         required property bool available
                         required property string unavailableReason
-                        required property int runningTaskCount
-                        required property int failedTaskCount
-                        required property int offlineAssetCount
-                        required property int pendingWorkflowCount
                         required property string recentArtifact
                         required property string coverUrl
-                        property bool needsAttention: !available || failedTaskCount > 0
-                            || offlineAssetCount > 0 || pendingWorkflowCount > 0
-                        property string projectStateText: {
-                            if (!available)
-                                return unavailableReason || qsTr("项目已移动或不可用")
-                            if (failedTaskCount > 0)
-                                return qsTr("失败 %1").arg(failedTaskCount)
-                            if (offlineAssetCount > 0)
-                                return qsTr("离线素材 %1").arg(offlineAssetCount)
-                            if (pendingWorkflowCount > 0)
-                                return qsTr("待确认 %1").arg(pendingWorkflowCount)
-                            if (runningTaskCount > 0)
-                                return qsTr("运行 %1").arg(runningTaskCount)
-                            return "MEDIAFLOW PROJECT"
-                        }
+                        property string projectStateText: available ? "MEDIAFLOW PROJECT"
+                            : unavailableReason || qsTr("项目已移动或不可用")
                         x: 6
                         width: recentList.cellWidth - 12
                         height: recentList.cellHeight - 12
@@ -739,13 +699,12 @@ Rectangle {
                                     width: 7
                                     height: 7
                                     radius: 4
-                                    color: needsAttention ? Theme.warning
-                                        : runningTaskCount > 0 ? Theme.accentHover : Theme.success
+                                    color: !available ? Theme.warning : Theme.success
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     text: projectStateText
-                                    color: needsAttention ? Theme.warning : Theme.textMuted
+                                    color: !available ? Theme.warning : Theme.textMuted
                                     font.pixelSize: Theme.fontSizeCaption
                                     font.letterSpacing: projectStateText === "MEDIAFLOW PROJECT" ? 0.7 : 0
                                     elide: Text.ElideRight
@@ -788,7 +747,6 @@ Rectangle {
             }
         }
 
-        Item { Layout.preferredHeight: 18 }
     }
 }
 }

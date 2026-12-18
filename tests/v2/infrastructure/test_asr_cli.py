@@ -1126,6 +1126,43 @@ def test_audio_preparation_preserves_strongly_antiphase_stereo_signal(
         CacheManager(paths.runtime_dir / "cache").cleanup_run(prepared.parent)
 
 
+def test_audio_preparation_seeks_to_exact_region_before_decoding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    import numpy as np
+
+    paths = _runtime_paths(tmp_path)
+    source = tmp_path / "tones.wav"
+    # The requested second half has a different frequency from the intro.
+    sample_rate = 16000
+    clock = np.arange(sample_rate * 2) / sample_rate
+    signal = np.concatenate([np.sin(2 * np.pi * frequency * clock) for frequency in (220, 880)])
+    with wave.open(str(source), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(sample_rate)
+        output.writeframes((signal * 12000).astype("<i2").tobytes())
+    service = AudioPreparationService(paths)
+    commands: list[list[str]] = []
+    run = service.ffmpeg.run_progress
+
+    def capture(arguments, **kwargs):
+        commands.append(list(arguments))
+        return run(arguments, **kwargs)
+
+    monkeypatch.setattr(service.ffmpeg, "run_progress", capture)
+    prepared = service.prepare_for_asr(source, start_seconds=2.5, end_seconds=3.5)
+    with wave.open(str(prepared), "rb") as result:
+        assert result.getnframes() == sample_rate
+        samples = np.frombuffer(result.readframes(sample_rate), dtype="<i2")
+    frequency = np.fft.rfftfreq(len(samples), 1 / sample_rate)[np.argmax(np.abs(np.fft.rfft(samples)))]
+    assert abs(frequency - 880) < 1
+    assert commands[0].index("-ss") < commands[0].index("-i")
+
+
 def test_audio_preparation_probe_failure_does_not_allocate_a_cache_run(
     tmp_path: Path,
 ) -> None:

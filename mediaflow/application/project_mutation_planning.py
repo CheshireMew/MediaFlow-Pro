@@ -66,6 +66,8 @@ def _change_scopes(
     sequence_root = f"/sequences/{sequence}"
     if operation == "project.create":
         return ["/project"]
+    if operation == "project.rename":
+        return ["/project/name"]
     if operation in {"project.upgrade", "project.version.restore"}:
         return ["/project"]
     if operation == "project.version.create":
@@ -87,6 +89,10 @@ def _change_scopes(
         return ["/assets", sequence_root, "/subtitles", "/highlights"]
     if operation == "timeline.interchange.import":
         return ["/assets", "/sequences", "/subtitles"]
+    if operation == "timeline.cut.apply":
+        return ["/sequences", "/subtitles"]
+    if operation in {"subtitle.cut.apply", "subtitle.placements.replace"}:
+        return ["/subtitles"]
     if operation.startswith("voiceover."):
         scopes = ["/voiceover"]
         if operation == "voiceover.take.add":

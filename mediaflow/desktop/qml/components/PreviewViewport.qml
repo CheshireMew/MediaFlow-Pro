@@ -24,20 +24,28 @@ Rectangle {
     property bool hdrEnabled: false
     property int profileWidth: 1920
     property int profileHeight: 1080
+    property int fpsNumerator: 25
+    property int fpsDenominator: 1
+    property int expectedDuration: 0
+    property real preferredPlaybackRate: 1.0
+    property bool playbackSettingsReady: false
     property var subtitleRenderSpecs: []
     property bool exportPreviewActive: false
     property bool transformInteractionEnabled: true
     property var exportPreviewOptions: ({})
     property url watermarkSource: ""
     readonly property var watermarkPreview: exportPreviewOptions.watermark || ({})
-    readonly property int position: preview.position
+    readonly property int position: seekPending ? boundedPlaybackFrame(requestedSeekFrame) : preview.position
     readonly property int duration: preview.duration
     readonly property bool playing: preview.playing
     readonly property bool buffering: preview.buffering
     readonly property int bufferedFrames: preview.bufferedFrames
     readonly property bool playbackRequested: pendingPlaybackMode !== 0
+    readonly property bool playbackActive: transportIntent >= 0 ? transportIntent === 1
+        : playing || playbackRequested
+    readonly property int navigationPosition: position
     property alias playbackRate: preview.playbackRate
-
+    readonly property int displayDuration: duration > 0 ? duration : expectedDuration
     readonly property bool loading: preparationState === "preparing"
         || (source.length > 0 && duration <= 0 && preview.errorString.length === 0
             && ["failed", "cancelled", "paused"].indexOf(preparationState) < 0)
@@ -48,7 +56,12 @@ Rectangle {
     property int playbackRangeEnd: -1
     property int pendingPlaybackMode: 0
     property int pendingPlaybackFrame: 0
-    property int pendingPlaybackAttempts: 0
+    property bool pendingPlaybackSubmitted: false
+    // -1 follows native defaults; 0/1 preserve the user's last pause/play for
+    // this source, including temporary native restarts during a seek or resize.
+    property int transportIntent: -1
+    property bool seekPending: false
+    property int requestedSeekFrame: 0
     property real viewportZoom: 1.0
     property real viewportPanX: 0
     property real viewportPanY: 0
@@ -56,11 +69,38 @@ Rectangle {
     property real previewVolumeBeforeMute: 1.0
     property bool previewMuted: false
     property bool resumeAfterScrub: false
+    property int resumePlaybackMode: 1
     property int scrubFrame: 0
     property int visibilityBeforeFullscreen: Window.Windowed
+    property bool videoFullscreen: false
+    property var videoFullscreenWindow: null
+    property int visibilityBeforeVideoFullscreen: Window.Windowed
+    property bool fullscreenControlsVisible: true
+    property point fullscreenPointerPosition: Qt.point(-1, -1)
 
     signal droppedFramesReported(int droppedFrames)
     signal hdrActiveReported(bool active)
+    signal playbackRateEdited(real rate)
+
+    Component.onCompleted: {
+        preview.playbackRate = preferredPlaybackRate;
+        playbackSettingsReady = true;
+    }
+    onPreferredPlaybackRateChanged: {
+        if (playbackSettingsReady && preview.playbackRate > 0)
+            preview.playbackRate = preferredPlaybackRate;
+    }
+    onPlaybackRateChanged: {
+        if (playbackSettingsReady && playbackRate > 0)
+            playbackRateEdited(playbackRate);
+    }
+
+    function togglePlayback() {
+        if (playbackActive)
+            pause();
+        else if (playbackReady)
+            playPreview();
+    }
 
     function toggleMute() {
         if (previewMuted) {
@@ -72,7 +112,7 @@ Rectangle {
         }
     }
 
-    function toggleFullscreen() {
+    function toggleWindowFullscreen() {
         const host = root.Window.window;
         if (!host)
             return;
@@ -81,6 +121,111 @@ Rectangle {
         } else {
             visibilityBeforeFullscreen = host.visibility === Window.Maximized ? Window.Maximized : Window.Windowed;
             host.visibility = Window.FullScreen;
+        }
+    }
+
+    function toggleVideoFullscreen() {
+        if (videoFullscreen) {
+            exitVideoFullscreen();
+            return;
+        }
+        const host = root.Window.window;
+        if (!host || !playbackReady)
+            return;
+        videoFullscreenWindow = host;
+        visibilityBeforeVideoFullscreen = host.visibility;
+        fullscreenPointerPosition = Qt.point(-1, -1);
+        videoFullscreen = true;
+        host.visibility = Window.FullScreen;
+        root.forceActiveFocus();
+        showFullscreenControls();
+    }
+
+    function exitVideoFullscreen() {
+        if (!videoFullscreen)
+            return;
+        const host = videoFullscreenWindow;
+        videoFullscreen = false;
+        fullscreenControlsTimer.stop();
+        fullscreenControlsVisible = true;
+        videoFullscreenWindow = null;
+        if (host && host.visibility === Window.FullScreen)
+            host.visibility = visibilityBeforeVideoFullscreen;
+        root.forceActiveFocus();
+    }
+
+    function showFullscreenControls() {
+        if (!videoFullscreen)
+            return;
+        fullscreenControlsVisible = true;
+        fullscreenControlsTimer.restart();
+    }
+
+    onSourceChanged: if (!source.length) exitVideoFullscreen()
+    Component.onDestruction: root.exitVideoFullscreen()
+
+    Rectangle {
+        id: videoFullscreenLayer
+        objectName: "videoFullscreenLayer"
+        parent: root.videoFullscreenWindow ? root.videoFullscreenWindow.contentItem : null
+        anchors.fill: parent
+        visible: root.videoFullscreen
+        color: "black"
+        z: 1000
+    }
+
+    states: State {
+        name: "videoFullscreen"
+        when: root.videoFullscreen
+        ParentChange {
+            target: root
+            parent: videoFullscreenLayer
+            x: 0
+            y: 0
+            width: videoFullscreenLayer.width
+            height: videoFullscreenLayer.height
+        }
+    }
+
+    Connections {
+        target: root.videoFullscreenWindow
+        function onVisibilityChanged() {
+            if (root.videoFullscreen && target.visibility !== Window.FullScreen
+                    && target.visibility !== Window.Minimized)
+                root.exitVideoFullscreen();
+        }
+    }
+
+    Shortcut {
+        sequences: ["Escape", "F11"]
+        enabled: root.videoFullscreen
+        onActivated: root.exitVideoFullscreen()
+    }
+    Shortcut {
+        sequence: "Space"
+        enabled: root.videoFullscreen
+        autoRepeat: false
+        onActivated: root.togglePlayback()
+    }
+    HoverHandler {
+        enabled: root.videoFullscreen
+        cursorShape: root.fullscreenControlsVisible ? Qt.ArrowCursor : Qt.BlankCursor
+        onPointChanged: {
+            if (point.position.x !== root.fullscreenPointerPosition.x
+                    || point.position.y !== root.fullscreenPointerPosition.y) {
+                root.fullscreenPointerPosition = point.position;
+                root.showFullscreenControls();
+            }
+        }
+    }
+    Timer {
+        id: fullscreenControlsTimer
+        interval: 2200
+        onTriggered: {
+            if (previewControlBar.keepVisible)
+                restart();
+            else
+                root.fullscreenControlsVisible = false;
         }
     }
 
@@ -96,49 +241,46 @@ Rectangle {
 
     function cancelPendingPlayback() {
         pendingPlaybackMode = 0;
-        pendingPlaybackAttempts = 0;
-        playbackRetryTimer.stop();
+        pendingPlaybackSubmitted = false;
     }
 
     function confirmPendingPlaybackProgress() {
-        if (pendingPlaybackMode === 0 || !preview.playing)
+        if (pendingPlaybackMode === 0 || !pendingPlaybackSubmitted || seekPending || !preview.playing)
             return;
         const startFrame = boundedPlaybackFrame(pendingPlaybackFrame);
         const boundary = pendingPlaybackMode === 2 ? Math.max(startFrame, playbackRangeEnd - 1) : pendingPlaybackMode < 0 ? 0 : preview.duration - 1;
         const available = Math.abs(boundary - startFrame);
         const required = Math.min(2, Math.max(1, available));
         const progressed = pendingPlaybackMode < 0 ? startFrame - preview.position : preview.position - startFrame;
-        if (progressed >= required)
+        if (progressed >= required) {
             cancelPendingPlayback();
+        }
     }
 
     function attemptPendingPlayback() {
-        if (pendingPlaybackMode === 0)
+        if (pendingPlaybackMode === 0 || pendingPlaybackSubmitted || !playbackReady)
             return;
-        if (pendingPlaybackAttempts >= 40) {
-            cancelPendingPlayback();
-            return;
-        }
-        pendingPlaybackAttempts += 1;
-        if (preview.duration <= 0) {
-            playbackRetryTimer.start();
-            return;
-        }
-        if (preview.playing) {
-            playbackRetryTimer.start();
-            return;
-        }
+        // Startup and seeking may take longer than a frame. Submit once and
+        // await native progress; another seek/play would restart that work.
+        pendingPlaybackSubmitted = true;
         if (pendingPlaybackMode === 2) {
             playbackRangeStart = Math.max(0, Math.min(preview.duration - 1, playbackRangeStart));
             playbackRangeEnd = Math.max(playbackRangeStart + 1, Math.min(preview.duration, playbackRangeEnd));
         }
         const startFrame = boundedPlaybackFrame(pendingPlaybackFrame);
+        requestedSeekFrame = startFrame;
+        seekPending = true;
         if (pendingPlaybackMode > 0 && preview.playbackRate <= 0)
-            preview.playbackRate = 1.0;
+            preview.playbackRate = root.preferredPlaybackRate;
         else if (pendingPlaybackMode < 0 && preview.playbackRate >= 0)
             preview.playbackRate = -1.0;
-        if ((pendingPlaybackMode === 1 && startFrame >= preview.duration - 1) || (pendingPlaybackMode === -1 && startFrame <= 0)) {
+        if (pendingPlaybackMode === 0)
+            return;
+        if ((pendingPlaybackMode === 1 && startFrame >= preview.duration - 1)
+                || (pendingPlaybackMode === -1 && startFrame <= 0)
+                || (pendingPlaybackMode === 2 && playbackRangeEnd - playbackRangeStart <= 1)) {
             cancelPendingPlayback();
+            transportIntent = 0;
             preview.seek(startFrame);
             preview.pause();
             return;
@@ -148,53 +290,60 @@ Rectangle {
             preview.playRange(playbackRangeStart, playbackRangeEnd);
         else
             preview.playRange(0, preview.duration);
-        playbackRetryTimer.start();
     }
 
     function playPreviewFrom(frame) {
+        resumeAfterScrub = false;
+        transportIntent = 1;
+        cancelPendingPlayback();
         clearPlaybackRange();
-        pendingPlaybackMode = 1;
         pendingPlaybackFrame = Math.max(0, Math.round(frame));
-        pendingPlaybackAttempts = 0;
-        attemptPendingPlayback();
+        pendingPlaybackMode = 1;
+        Qt.callLater(root.attemptPendingPlayback);
     }
 
     function playPreview() {
-        playPreviewFrom(preview.position);
+        playPreviewFrom(navigationPosition);
     }
 
     function playReversePreviewFrom(frame) {
+        resumeAfterScrub = false;
+        transportIntent = 1;
+        cancelPendingPlayback();
         clearPlaybackRange();
-        pendingPlaybackMode = -1;
         pendingPlaybackFrame = Math.max(0, Math.round(frame));
-        pendingPlaybackAttempts = 0;
-        attemptPendingPlayback();
+        pendingPlaybackMode = -1;
+        Qt.callLater(root.attemptPendingPlayback);
     }
 
     function playReversePreview() {
-        playReversePreviewFrom(preview.position);
+        playReversePreviewFrom(navigationPosition);
     }
 
     function playRequestedRange(startFrame, endFrame) {
+        resumeAfterScrub = false;
+        transportIntent = 1;
+        cancelPendingPlayback();
         playbackRangeStart = Math.max(0, Math.round(startFrame));
         playbackRangeEnd = Math.max(playbackRangeStart + 1, Math.round(endFrame));
-        pendingPlaybackMode = 2;
         pendingPlaybackFrame = playbackRangeStart;
-        pendingPlaybackAttempts = 0;
-        attemptPendingPlayback();
+        pendingPlaybackMode = 2;
+        Qt.callLater(root.attemptPendingPlayback);
     }
 
     function stopPreview() {
-        cancelPendingPlayback();
-        preview.pause();
+        pause();
         clearPlaybackRange();
-        preview.seek(0);
+        seek(0);
     }
 
     function beginScrub() {
+        resumeAfterScrub = playbackActive;
+        resumePlaybackMode = pendingPlaybackMode === 2 || playbackRangeStart >= 0
+            ? 2 : preview.playbackRate < 0 ? -1 : 1;
+        transportIntent = 0;
         cancelPendingPlayback();
-        scrubFrame = preview.position;
-        resumeAfterScrub = preview.playing;
+        scrubFrame = navigationPosition;
         preview.pause();
     }
 
@@ -202,11 +351,13 @@ Rectangle {
         if (!resumeAfterScrub)
             return;
         resumeAfterScrub = false;
+        transportIntent = 1;
         if (playbackRangeStart >= 0 && playbackRangeEnd > playbackRangeStart) {
             pendingPlaybackFrame = Math.max(playbackRangeStart, Math.min(playbackRangeEnd - 1, scrubFrame));
             pendingPlaybackMode = 2;
-            pendingPlaybackAttempts = 0;
-            attemptPendingPlayback();
+            Qt.callLater(root.attemptPendingPlayback);
+        } else if (resumePlaybackMode < 0) {
+            playReversePreviewFrom(scrubFrame);
         } else {
             playPreviewFrom(scrubFrame);
         }
@@ -219,22 +370,68 @@ Rectangle {
     }
 
     function seek(frame) {
+        const resumePendingMode = playbackRequested && transportIntent === 1 ? pendingPlaybackMode : 0;
         cancelPendingPlayback();
         scrubFrame = boundedPlaybackFrame(frame);
-        preview.seek(scrubFrame);
+        if (playbackRangeStart >= 0 && (scrubFrame < playbackRangeStart || scrubFrame >= playbackRangeEnd))
+            clearPlaybackRange();
+        requestedSeekFrame = scrubFrame;
+        seekPending = true;
+        if (resumePendingMode !== 0) {
+            pendingPlaybackMode = resumePendingMode === 2 && playbackRangeStart < 0 ? 1 : resumePendingMode;
+            pendingPlaybackFrame = scrubFrame;
+            Qt.callLater(root.attemptPendingPlayback);
+        } else {
+            preview.seek(scrubFrame);
+        }
+    }
+
+    function stepFrames(frames) {
+        pause();
+        clearPlaybackRange();
+        seek(navigationPosition + frames);
+    }
+
+    function shuttle(direction) {
+        const active = playbackActive;
+        const nextRate = active && playbackRate * direction > 0
+            ? direction * Math.min(4, Math.abs(playbackRate) * 2) : direction;
+        if (active && nextRate === playbackRate)
+            return;
+        if (active && playbackRangeStart < 0) {
+            transportIntent = 1;
+            if (!playbackRequested) {
+                pendingPlaybackFrame = navigationPosition;
+                pendingPlaybackSubmitted = true;
+            }
+            pendingPlaybackMode = direction;
+            // The native rate command already continues playback at its current
+            // position. Sending another seek/play here would restart it twice.
+            playbackRate = nextRate;
+        } else {
+            playbackRate = nextRate;
+            if (direction < 0)
+                playReversePreview();
+            else
+                playPreview();
+        }
     }
 
     function pause() {
+        resumeAfterScrub = false;
+        transportIntent = 0;
         cancelPendingPlayback();
         preview.pause();
     }
 
-    Timer {
-        id: playbackRetryTimer
-        interval: 100
-        repeat: false
-        onTriggered: root.attemptPendingPlayback()
+    function resetPlayback() {
+        pause();
+        clearPlaybackRange();
+        seekPending = false;
     }
+
+    onPlaybackReadyChanged: if (playbackReady && playbackRequested)
+        Qt.callLater(root.attemptPendingPlayback)
 
     DragHandler {
         id: previewPanHandler
@@ -270,11 +467,11 @@ Rectangle {
             orientation: Gradient.Vertical
             GradientStop {
                 position: 0.0
-                color: Theme.window
+                color: root.videoFullscreen ? "black" : Theme.window
             }
             GradientStop {
                 position: 1.0
-                color: Theme.surfaceSunken
+                color: root.videoFullscreen ? "black" : Theme.surfaceSunken
             }
         }
     }
@@ -284,7 +481,7 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.bottom: previewControlBar.top
+        anchors.bottom: root.videoFullscreen ? root.bottom : previewControlBar.top
     }
 
     Rectangle {
@@ -292,26 +489,28 @@ Rectangle {
         objectName: "previewSurface"
         anchors.centerIn: previewStage
         readonly property real targetAspectRatio: Math.max(1, root.profileWidth) / Math.max(1, root.profileHeight)
-        readonly property real maximumWidth: Math.max(1, Math.min(previewStage.width - 72, 1080))
-        readonly property real maximumHeight: Math.max(1, previewStage.height - 44)
+        readonly property real maximumWidth: root.videoFullscreen ? previewStage.width
+            : Math.max(1, Math.min(previewStage.width - 72, 1080))
+        readonly property real maximumHeight: root.videoFullscreen ? previewStage.height
+            : Math.max(1, previewStage.height - 44)
         width: Math.min(maximumWidth, maximumHeight * targetAspectRatio)
         height: width / targetAspectRatio
-        scale: root.viewportZoom
+        scale: root.videoFullscreen ? 1 : root.viewportZoom
         transform: Translate {
-            x: root.viewportPanX
-            y: root.viewportPanY
+            x: root.videoFullscreen ? 0 : root.viewportPanX
+            y: root.videoFullscreen ? 0 : root.viewportPanY
         }
         color: Theme.previewSurface
         border.color: Theme.border
-        border.width: 1
-        radius: Theme.radiusSmall
+        border.width: root.videoFullscreen ? 0 : 1
+        radius: root.videoFullscreen ? 0 : Theme.radiusSmall
         clip: true
 
         MltPreviewItem {
             id: preview
             objectName: "previewPlayer"
             anchors.fill: parent
-            anchors.margins: 1
+            anchors.margins: root.videoFullscreen ? 0 : 1
             source: root.source
             runtimeRoot: root.runtimeRoot
             mltLibrary: root.mltLibrary
@@ -329,23 +528,44 @@ Rectangle {
                 }
             }
             onHdrActiveChanged: root.hdrActiveReported(hdrActive)
-            onDurationChanged: if (preview.duration > 0 && root.playbackRequested)
-                Qt.callLater(root.attemptPendingPlayback)
+            onDurationChanged: {
+                if (preview.duration <= 0) {
+                    root.pendingPlaybackSubmitted = false;
+                    if (!root.playbackRequested)
+                        root.transportIntent = -1;
+                } else if (root.playbackRequested)
+                    Qt.callLater(root.attemptPendingPlayback);
+            }
+            onErrorStringChanged: if (errorString.length > 0)
+                root.resetPlayback()
             onPositionChanged: {
+                if (root.seekPending) {
+                    if (position !== root.boundedPlaybackFrame(root.requestedSeekFrame))
+                        return;
+                    root.seekPending = false;
+                }
+                if (root.playbackRequested && !root.pendingPlaybackSubmitted)
+                    return;
                 root.confirmPendingPlaybackProgress();
                 const start = root.playbackRangeStart >= 0 ? root.playbackRangeStart : 0;
                 const end = root.playbackRangeEnd > start ? root.playbackRangeEnd : preview.duration;
                 const lastFrame = Math.max(start, end - 1);
                 if (preview.playbackRate >= 0 && preview.position >= lastFrame) {
-                    root.cancelPendingPlayback();
-                    preview.pause();
+                    root.pause();
                     if (root.playbackRangeStart >= 0)
                         root.clearPlaybackRange();
                 } else if (preview.playbackRate < 0 && preview.position <= start) {
-                    root.cancelPendingPlayback();
-                    preview.pause();
+                    root.pause();
                 }
             }
+        }
+
+        TapHandler {
+            objectName: "previewPlaybackTap"
+            acceptedButtons: Qt.LeftButton
+            gesturePolicy: TapHandler.DragThreshold
+            enabled: root.playbackReady
+            onTapped: root.togglePlayback()
         }
 
         Timer {
@@ -379,6 +599,7 @@ Rectangle {
             anchors.fill: parent
             previewPosition: preview.position
             interactionVisible: root.transformInteractionEnabled && !root.exportPreviewActive
+                && !root.videoFullscreen
         }
 
         PreviewExportOverlay {
@@ -393,15 +614,22 @@ Rectangle {
 
         Column {
             anchors.centerIn: parent
-            visible: root.source.length === 0 || preview.errorString.length > 0
+            visible: root.source.length === 0 || root.loading || preview.errorString.length > 0
                 || ["preparing", "failed", "cancelled", "paused"].indexOf(root.preparationState) >= 0
             width: Math.min(parent.width - 40, 520)
             spacing: 10
+            BusyIndicator {
+                objectName: "previewLoadingIndicator"
+                anchors.horizontalCenter: parent.horizontalCenter
+                visible: root.loading
+                running: visible
+            }
             Text {
                 objectName: "previewStateMessage"
                 width: parent.width
                 text: preview.errorString.length > 0 ? qsTr("预览不可用：") + preview.errorString
                     : root.preparationState === "preparing" ? qsTr("正在准备预览…")
+                    : root.loading ? qsTr("正在载入视频…")
                     : root.preparationState === "failed" ? qsTr("预览准备失败")
                         + (root.preparationError.length ? "：" + root.preparationError : "")
                     : root.preparationState === "cancelled" ? qsTr("预览准备已取消")
@@ -416,8 +644,14 @@ Rectangle {
                 objectName: "retryPreviewButton"
                 anchors.horizontalCenter: parent.horizontalCenter
                 visible: root.preparationState === "failed" || root.preparationState === "cancelled"
+                    || preview.errorString.length > 0
                 text: qsTr("重试预览")
-                onClicked: root.retryRequested()
+                onClicked: {
+                    if (preview.errorString.length > 0)
+                        preview.reloadToken += 1;
+                    else
+                        root.retryRequested();
+                }
             }
             AppButton {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -450,5 +684,7 @@ Rectangle {
         id: previewControlBar
         viewport: root
         preview: preview
+        visible: !root.videoFullscreen || root.fullscreenControlsVisible
+        z: 50
     }
 }

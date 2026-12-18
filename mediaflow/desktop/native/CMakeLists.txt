@@ -14,6 +14,8 @@ qt_add_plugin(mediaflownativeplugin
     MltPreviewItem.h
     MltRuntime.cpp
     MltRuntime.h
+    MediaDiagnostics.cpp
+    MediaDiagnostics.h
     plugin.cpp
 )
 

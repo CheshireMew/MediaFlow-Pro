@@ -17,6 +17,9 @@ Item {
     property var taskData: ({})
     signal sourceRequested(string assetId, int frame)
     property string searchResultMode: "files"
+    property bool preferencesReady: false
+    onSearchResultModeChanged: if (preferencesReady)
+        mediaflow.workspaceSettingsController.rememberPanelPreference("asset_search_mode", searchResultMode)
     readonly property string viewMode: String(
         mediaflow.settingsController.settingsData.assetViewMode || "list")
     readonly property var contextAssetData: mediaflow.mediaController.selectedAssetId === contextAssetId
@@ -77,7 +80,11 @@ Item {
         mediaflow.workspaceSettingsController.setAssetViewMode(nextMode);
     }
 
-    Component.onCompleted: refreshTask()
+    Component.onCompleted: {
+        searchResultMode = mediaflow.workspaceSettingsController.panelViewPreferences().asset_search_mode;
+        preferencesReady = true;
+        refreshTask();
+    }
 
     Connections {
         target: mediaflow.taskController

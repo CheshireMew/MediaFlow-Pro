@@ -34,6 +34,7 @@ class MediaController(ControllerFacet[MediaControllerScope]):
         self._asset_search_text = ""
         self._asset_bin_id = ""
         self._source_sequence_id = ""
+        self._source_request_id = 0
         self.projectStateChanged.connect(self._refresh_context)
 
     def prepare_project_unbind(self) -> None:
@@ -42,7 +43,10 @@ class MediaController(ControllerFacet[MediaControllerScope]):
         self.setAssetBinFilter("")
 
     def _refresh_context(self) -> None:
-        if self._source_sequence_id != self._session.state.binding.active_sequence_id:
+        if (
+            self._source_sequence_id
+            and self._source_sequence_id != self._session.state.binding.active_sequence_id
+        ):
             self.closeSourceMonitor()
         self.setAssetBinFilter(self._asset_bin_id)
 
@@ -180,25 +184,38 @@ class MediaController(ControllerFacet[MediaControllerScope]):
     @Slot(str)
     @report_ui_errors
     def openSourceMonitor(self, asset_id: str) -> None:
-        if not self._session.state.binding.current:
+        binding = self._session.state.binding
+        if not binding.current:
             raise RuntimeError("当前没有打开的项目")
-        asset = self._session.state.binding.require_current().get_asset(asset_id)
+        self._source_request_id += 1
+        request_id = self._source_request_id
+        generation = binding.generation
+        sequence_id = binding.active_sequence_id
+        current = binding.require_current()
+        active_profile = binding.require_timeline().state.sequence.profile
+        asset = current.get_asset(asset_id)
         if asset.kind not in {AssetKind.VIDEO, AssetKind.AUDIO, AssetKind.IMAGE}:
             raise ValueError("该素材类型不能在源监视器中播放")
-        project = self._session.state.binding.require_current().get_project()
-        main_profile = (
-            self._session.state.binding.require_current().get_sequence(project.main_sequence_id).profile
-        )
-        active_profile = self._session.state.binding.require_timeline().state.sequence.profile
+        project = current.get_project()
+        main_profile = current.get_sequence(project.main_sequence_id).profile
         timeline_asset = asset.in_frame_clock(main_profile, active_profile)
         duration = timeline_asset.metadata.duration_frames or 150
         graph = self._session._api.write_asset_preview_snapshot(
-            self._session.state.binding.require_current().project_dir,
-            self._session.state.binding.active_sequence_id,
+            current.project_dir,
+            sequence_id,
             asset.id,
         )
+        # Service waits may process a newer open/close or a project switch.
+        # The older graph must not restore a monitor the user has left.
+        if (
+            request_id != self._source_request_id
+            or generation != binding.generation
+            or sequence_id != binding.active_sequence_id
+            or current is not binding.current
+        ):
+            return
         self._source_asset_id = asset.id
-        self._source_sequence_id = self._session.state.binding.active_sequence_id
+        self._source_sequence_id = sequence_id
         self._source_graph_path = str(graph)
         self._source_name = asset.name
         self._source_duration = duration
@@ -208,6 +225,7 @@ class MediaController(ControllerFacet[MediaControllerScope]):
 
     @Slot()
     def closeSourceMonitor(self) -> None:
+        self._source_request_id += 1
         self._source_sequence_id = ""
         self._source_asset_id = ""
         self._source_graph_path = ""

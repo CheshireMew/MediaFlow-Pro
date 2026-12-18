@@ -21,17 +21,33 @@ Flickable {
     boundsBehavior: Flickable.StopAtBounds
 
     function scheduleFilmstrip() {
-        filmstripRequest.restart();
+        if (canvas.view.playbackActive || canvas.view.previewLoading)
+            filmstripRequest.stop();
+        else
+            filmstripRequest.restart();
         viewportRequest.restart();
     }
 
     onContentXChanged: scheduleFilmstrip()
     onWidthChanged: scheduleFilmstrip()
-    Component.onCompleted: scheduleFilmstrip()
+    function updateFilmstripPlayback() {
+        mediaflow.timelineViewController.setFilmstripPlaybackActive(canvas.view.playbackActive);
+    }
+    Component.onCompleted: {
+        Qt.callLater(canvas.updateFilmstripPlayback);
+        scheduleFilmstrip();
+    }
 
     Connections {
         target: canvas.view
         function onPixelsPerFrameChanged() { canvas.scheduleFilmstrip(); }
+        function onPreviewLoadingChanged() { canvas.scheduleFilmstrip(); }
+        function onPlaybackActiveChanged() {
+            // Service calls can process queued playback signals. Let the QML
+            // state binding finish before entering that nested event loop.
+            Qt.callLater(canvas.updateFilmstripPlayback);
+            canvas.scheduleFilmstrip();
+        }
     }
 
     Connections {
@@ -362,9 +378,10 @@ Flickable {
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     onClicked: function (mouse) {
                         mediaflow.timelineViewController.selectTimelineRange(rangeId)
-                        view.seekToFrame(startFrame)
-                        if (mouse.button === Qt.RightButton && view.canEdit)
+                        if (mouse.button === Qt.RightButton)
                             view.openTimelineItemContextMenu("range", rangeId, name)
+                        else
+                            view.seekToFrame(startFrame)
                     }
                 }
             }
@@ -503,6 +520,24 @@ Flickable {
         timelineCanvas: canvas
     }
 
+    Repeater {
+        model: mediaflow.workspaceViewController.editComparison.ranges || []
+        delegate: Rectangle {
+            required property var modelData
+            objectName: "timelineExcludedRange"
+            x: modelData.start_frame * canvas.view.pixelsPerFrame
+            y: 28
+            width: Math.max(1, (modelData.end_frame - modelData.start_frame) * canvas.view.pixelsPerFrame)
+            height: tracksColumn.height
+            color: "#777777"
+            opacity: 0.84
+            border.width: 1
+            border.color: "#a3a3a3"
+            z: 7
+            Accessible.name: qsTr("已剪除的区间")
+        }
+    }
+
     Rectangle {
         objectName: "timelinePlayhead"
         x: view.visiblePlayheadFrame * view.pixelsPerFrame
@@ -528,7 +563,8 @@ Flickable {
         y: 0
         width: canvas.contentWidth
         height: 28
-        z: 9
+        z: 7
+        acceptedButtons: Qt.LeftButton
         onPressed: view.beginPlayheadScrub(mouseX / view.pixelsPerFrame)
         onPositionChanged: if (pressed)
             view.updatePlayheadScrub(mouseX / view.pixelsPerFrame)

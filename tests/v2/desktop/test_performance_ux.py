@@ -16,6 +16,7 @@ from PySide6.QtCore import (
     QPointF,
     QSize,
     Qt,
+    QTimer,
     QUrl,
     Signal,
     Slot,
@@ -54,6 +55,7 @@ def _wait(predicate, seconds: float = 10) -> None:
     deadline = time.monotonic() + seconds
     while not predicate() and time.monotonic() < deadline:
         QTest.qWait(10)
+        time.sleep(0.001)
     assert predicate()
 
 
@@ -86,6 +88,9 @@ def desktop(tmp_path: Path, qapp: QGuiApplication):
         window = wrapInstance(getCppPointer(engine.rootObjects()[0])[0], QQuickWindow)
         _wait(lambda: window.findChild(QQuickItem, "workspace") is not None)
         _wait(lambda: bool(visual_clip_delegates(window)))
+        # Cold preview preparation is setup, not the transport response measured below.
+        viewport = window.findChild(QQuickItem, "previewViewport")
+        _wait(lambda: viewport.property("playbackReady"), seconds=30)
         yield window, controllers, asset.id, clip.id
     finally:
         controllers.shutdown()
@@ -165,6 +170,223 @@ def test_source_and_program_monitors_keep_separate_edit_positions(desktop) -> No
     _wait(lambda: player.property("position") == 70)
 
 
+def test_play_button_waits_for_slow_start_and_honors_the_last_click(desktop) -> None:
+    window, controllers, _asset_id, _clip_id = desktop
+    viewport = window.findChild(QQuickItem, "previewViewport")
+    player = window.findChild(QQuickItem, "previewPlayer")
+    play = window.findChild(QQuickItem, "previewPlayButton")
+    _wait(lambda: viewport.property("playbackReady"))
+    controllers.workspace_settings.setPreviewPlaybackRate(2.0)
+
+    # Hold the queued start command for longer than the former 100 ms retry
+    # interval, then run the real native player. Reissuing it resets this work,
+    # just as repeated cold seeks used to interrupt actual decoder startup.
+    starts = []
+    start_delay = QTimer(window)
+    start_delay.setSingleShot(True)
+    start_delay.setInterval(450)
+    start_delay.timeout.connect(player.play)
+    player.playRangeRequested.disconnect()
+
+    def queue_start(start: int, end: int, request: int) -> None:
+        starts.append((start, end, request))
+        start_delay.start()
+
+    player.playRangeRequested.connect(queue_start)
+    player.pauseRequested.connect(start_delay.stop)
+    try:
+        assert QMetaObject.invokeMethod(play, "click")
+        assert viewport.property("playbackRequested")
+        assert play.property("iconName") == "pause"
+        QTest.qWait(250)
+        assert len(starts) == 1
+        assert not player.property("playing")
+        _wait(lambda: viewport.property("playing") and viewport.property("position") >= 2)
+        assert len(starts) == 1
+        assert QMetaObject.invokeMethod(play, "click")
+        _wait(lambda: not viewport.property("playing"))
+
+        # Cancel before startup completes: it must stay paused afterwards.
+        assert QMetaObject.invokeMethod(play, "click")
+        QTest.qWait(60)
+        assert QMetaObject.invokeMethod(play, "click")
+        QTest.qWait(600)
+        assert not viewport.property("playbackRequested")
+        assert not player.property("playing")
+        assert play.property("iconName") == "play"
+
+        # An odd number of rapid clicks ends in playback; an even number above
+        # ended in pause. Only the user's three play actions may submit work.
+        previous_starts = len(starts)
+        for _ in range(5):
+            assert QMetaObject.invokeMethod(play, "click")
+            QTest.qWait(25)
+        _wait(lambda: viewport.property("playing") and not viewport.property("playbackRequested"))
+        assert len(starts) - previous_starts == 3
+    finally:
+        start_delay.stop()
+        player.pause()
+
+
+@pytest.mark.parametrize("operation", [
+    "seek_then_play", "rapid_step", "pause_then_play", "scrub_then_pause",
+    "scrub_then_stop", "remote_play_then_pause", "remote_play_then_stop",
+    "timeline_scrub_release", "reverse_scrub", "source_switch", "single_frame_range",
+    "empty_keyboard", "shuttle_speed_change",
+    "internal_restart_keeps_play_intent",
+])
+def test_transport_keeps_the_latest_user_operation(desktop, operation: str) -> None:
+    window, controllers, asset_id, _clip_id = desktop
+    viewport = window.findChild(QQuickItem, "previewViewport")
+    player = window.findChild(QQuickItem, "previewPlayer")
+    workspace = window.findChild(QQuickItem, "workspace")
+    timeline = window.findChild(QQuickItem, "timelinePanel")
+    _wait(lambda: viewport.property("playbackReady")
+          and window.findChild(QObject, "workspaceMemory").property("ready"))
+    viewport.seek(10)
+    _wait(lambda: player.property("position") == 10)
+    seeks = []
+    player.seekRequested.connect(lambda frame, _request: seeks.append(frame))
+
+    if operation == "seek_then_play":
+        viewport.seek(60)
+        viewport.playPreview()
+        QTest.qWait(150)
+        assert seeks[-1] == 60
+        _wait(lambda: player.property("playing") and player.property("position") >= 60)
+    elif operation == "rapid_step":
+        workspace.forceActiveFocus()
+        for _ in range(5):
+            QTest.keyClick(window, Qt.Key.Key_Right)
+        _wait(lambda: player.property("position") == 15, seconds=2)
+    elif operation == "pause_then_play":
+        viewport.playPreview()
+        _wait(lambda: player.property("playing") and player.property("position") >= 12)
+        viewport.togglePlayback()
+        viewport.togglePlayback()
+        _wait(lambda: player.property("playing"), seconds=2)
+    elif operation in {"scrub_then_pause", "scrub_then_stop", "timeline_scrub_release", "reverse_scrub"}:
+        if operation == "reverse_scrub":
+            viewport.playReversePreviewFrom(80)
+            _wait(lambda: player.property("playing") and player.property("position") <= 78)
+        else:
+            viewport.playPreview()
+            _wait(lambda: player.property("playing") and player.property("position") >= 12)
+        if operation == "timeline_scrub_release":
+            timeline.beginPlayheadScrub(60)
+            timeline.updatePlayheadScrub(65)
+            timeline.finishPlayheadScrub()
+            _wait(lambda: player.property("playing") and player.property("position") >= 65, seconds=2)
+        else:
+            viewport.beginScrub()
+            viewport.seek(60)
+            if operation == "scrub_then_pause":
+                viewport.pause()
+            elif operation == "scrub_then_stop":
+                viewport.stopPreview()
+            viewport.endScrub()
+            QTest.qWait(450)
+            if operation == "reverse_scrub":
+                assert viewport.property("playbackRate") < 0
+                _wait(lambda: player.property("playing") and player.property("position") < 60, seconds=2)
+            else:
+                assert not player.property("playing")
+                assert player.property("position") == (0 if operation == "scrub_then_stop" else 60)
+    elif operation in {"remote_play_then_pause", "remote_play_then_stop"}:
+        controllers.workspace_playback.remotePlayRequested.emit(60)
+        if operation == "remote_play_then_stop":
+            controllers.workspace_playback.remoteStopRequested.emit()
+        else:
+            controllers.workspace_playback.remotePauseRequested.emit()
+        QTest.qWait(500)
+        assert not player.property("playing")
+        assert not viewport.property("playbackRequested")
+        if operation == "remote_play_then_stop":
+            assert player.property("position") == 0
+    elif operation == "source_switch":
+        controllers.media.openSourceMonitor(asset_id)
+        viewport.playPreviewFrom(20)
+        workspace.setProperty("previewMode", "source")
+        _wait(lambda: viewport.property("playbackReady"))
+        QTest.qWait(350)
+        assert not player.property("playing")
+        assert player.property("position") == 0
+    elif operation == "single_frame_range":
+        viewport.seek(50)
+        _wait(lambda: player.property("position") == 50)
+        viewport.playRequestedRange(50, 51)
+        QTest.qWait(350)
+        assert not viewport.property("playbackRequested")
+        assert not player.property("playing")
+        assert player.property("position") == 50
+    elif operation == "empty_keyboard":
+        controllers.timeline_view.selectClip(_clip_id)
+        controllers.timeline_clips.deleteSelectedClips(False)
+        _wait(lambda: viewport.property("duration") == 0)
+        workspace.forceActiveFocus()
+        for key in (Qt.Key.Key_Space, Qt.Key.Key_L, Qt.Key.Key_J):
+            QTest.keyClick(window, key)
+        QTest.qWait(150)
+        assert not viewport.property("playbackRequested")
+        assert not viewport.property("playbackActive")
+    elif operation == "shuttle_speed_change":
+        viewport.playPreview()
+        _wait(lambda: player.property("playing") and player.property("position") >= 12)
+        starts = []
+        player.playRangeRequested.connect(lambda *_args: starts.append(True))
+        workspace.forceActiveFocus()
+        QTest.keyClick(window, Qt.Key.Key_L)
+        _wait(lambda: viewport.property("playbackRate") == 2 and player.property("playing"))
+        QTest.keyClick(window, Qt.Key.Key_J)
+        _wait(lambda: viewport.property("playbackRate") == -1 and player.property("playing"))
+        assert not starts
+        QTest.keyClick(window, Qt.Key.Key_K)
+        _wait(lambda: not player.property("playing"))
+    elif operation == "internal_restart_keeps_play_intent":
+        viewport.playPreview()
+        _wait(lambda: player.property("playing") and not viewport.property("playbackRequested"))
+        changes = []
+        viewport.playbackActiveChanged.connect(lambda: changes.append(viewport.property("playbackActive")))
+        viewport.setProperty("viewportZoom", 1.2)
+        QTest.qWait(350)
+        assert False not in changes
+        assert viewport.property("playbackActive")
+        viewport.pause()
+        _wait(lambda: not player.property("playing"))
+        assert not viewport.property("playbackActive")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_highlight_preview_preparation_respects_later_pause(desktop, cancel: bool) -> None:
+    window, controllers, asset_id, _clip_id = desktop
+    viewport = window.findChild(QQuickItem, "previewViewport")
+    player = window.findChild(QQuickItem, "previewPlayer")
+    _wait(lambda: viewport.property("playbackReady")
+          and window.findChild(QObject, "workspaceMemory").property("ready"))
+    current = controllers.session.state.binding.require_current()
+    candidate = current.add_manual_highlight(asset_id, start_frame=60, end_frame=85, title="Preview")
+    starts = []
+    player.playRangeRequested.connect(lambda *_args: starts.append(True))
+    controllers.highlights.previewHighlight(candidate.id)
+    controllers.session.preview.stop()
+    assert viewport.property("playbackRequested")
+    assert window.findChild(QQuickItem, "previewPlayButton").property("iconName") == "pause"
+    assert window.findChild(QQuickItem, "previewStopButton").isEnabled()
+    if cancel:
+        viewport.pause()
+    controllers.session.preview.compile()
+    _wait(lambda: viewport.property("playbackReady"))
+    if cancel:
+        QTest.qWait(200)
+        assert not player.property("playing")
+        assert not viewport.property("playbackRequested")
+        assert not starts
+    else:
+        _wait(lambda: player.property("playing") and player.property("position") > 60)
+        assert len(starts) == 1
+        viewport.pause()
+
+
 def test_small_workspaces_keep_visible_panels_inside_window(desktop, tmp_path) -> None:
     window, controllers, asset_id, _clip_id = desktop
     workspace = window.findChild(QQuickItem, "workspace")
@@ -214,9 +436,11 @@ def test_focused_volume_slider_owns_arrow_keys_and_keeps_global_commands(desktop
     window, controllers, _asset_id, _clip_id = desktop
     workspace = window.findChild(QQuickItem, "workspace")
     panel = window.findChild(QObject, "previewPanel")
+    player = window.findChild(QObject, "previewPlayer")
     _wait(lambda: controllers.workspace.previewStatus == "ready")
+    _wait(lambda: player.property("duration") > 70)
     controllers.workspace_playback.remoteSeekRequested.emit(70)
-    _wait(lambda: panel.property("programFrame") == 70)
+    _wait(lambda: panel.property("programFrame") == 70 and player.property("position") == 70)
     slider = next(
         item
         for item in _visual_items(window.contentItem())
@@ -236,16 +460,31 @@ def test_focused_volume_slider_owns_arrow_keys_and_keeps_global_commands(desktop
     _wait(lambda: panel.property("programFrame") == 71)
 
 
-def test_preview_preparing_and_failure_states_are_visible_and_retryable(desktop) -> None:
+def test_preview_preparing_and_failure_states_are_visible_and_retryable(desktop, monkeypatch) -> None:
     window, controllers, _asset_id, _clip_id = desktop
     _wait(lambda: controllers.workspace.previewStatus == "ready")
+    viewport = window.findChild(QQuickItem, "previewViewport")
+    _wait(lambda: viewport.property("playbackReady"))
+    controllers.session.lifecycle.cancel_filmstrip()
+    filmstrip_requests = []
+
+    def filmstrip(*args, **kwargs):
+        filmstrip_requests.append(kwargs)
+        return []
+
+    monkeypatch.setattr(controllers.session._api, "timeline_filmstrip_paths", filmstrip)
     preview = controllers.session.preview
     preview.stop()
     preview._set_preview_status("preparing")
     message = window.findChild(QQuickItem, "previewStateMessage")
     assert message.isVisible() and "正在准备" in message.property("text")
+    scroll = window.findChild(QQuickItem, "timelineScroll")
+    assert QMetaObject.invokeMethod(scroll, "scheduleFilmstrip")
+    QTest.qWait(250)
+    assert filmstrip_requests == []
     preview._set_preview_status("failed", "Capture failed")
     assert message.isVisible() and "Capture failed" in message.property("text")
+    _wait(lambda: bool(filmstrip_requests))
     retry = window.findChild(QQuickItem, "retryPreviewButton")
     assert retry.isVisible()
     assert QMetaObject.invokeMethod(retry, "clicked")

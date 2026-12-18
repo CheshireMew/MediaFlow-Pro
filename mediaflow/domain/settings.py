@@ -183,6 +183,7 @@ class WorkspacePanelLayoutSettings(DomainModel):
     tool_panel_visible: bool = True
     inspector_panel_visible: bool = True
     timeline_visible: bool = True
+    maximized_panel: Literal["", "tool", "preview", "inspector", "timeline"] = ""
 
     @field_validator("left_panel_width", "inspector_panel_width", "timeline_height")
     @classmethod
@@ -213,6 +214,32 @@ class WorkspaceLayoutsSettings(DomainModel):
     )
 
 
+class SequenceWorkspaceSettings(DomainModel):
+    playhead_frame: int = Field(default=0, ge=0)
+    timeline_zoom: float | None = Field(default=None, gt=0, le=12, allow_inf_nan=False)
+    timeline_scroll_x: float = Field(default=0, ge=0, allow_inf_nan=False)
+    timeline_scroll_y: float = Field(default=0, ge=0, allow_inf_nan=False)
+    preview_zoom: float = Field(default=1, ge=.5, le=4, allow_inf_nan=False)
+    preview_pan_x: float = Field(default=0, allow_inf_nan=False)
+    preview_pan_y: float = Field(default=0, allow_inf_nan=False)
+    selected_clip_ids: list[str] = Field(default_factory=list)
+    monitor_mode: Literal["program", "source"] = "program"
+    source_asset_id: str = ""
+    source_frame: int = Field(default=0, ge=0)
+    source_in: int = Field(default=0, ge=0)
+    source_out: int = Field(default=0, ge=0)
+
+
+class ProjectWorkspaceSettings(DomainModel):
+    active_sequence_id: str = ""
+    active_mode: str = "media"
+    asset_search: str = ""
+    asset_bin_id: str = ""
+    selected_asset_id: str = ""
+    selected_document_id: str = ""
+    sequences: dict[str, SequenceWorkspaceSettings] = Field(default_factory=dict)
+
+
 class UiSettings(DomainModel):
     language: Literal["zh_CN", "en", "ja"] = "zh_CN"
     theme: Literal["dark", "high_contrast"] = "dark"
@@ -225,6 +252,16 @@ class UiSettings(DomainModel):
         default_factory=WorkspaceLayoutsSettings
     )
     workspace_tour_completed: bool = False
+    preview_playback_rate: float = Field(default=1.0, ge=0.25, le=4.0, allow_inf_nan=False)
+    preview_volume: float = Field(default=1, ge=0, le=1, allow_inf_nan=False)
+    preview_volume_before_mute: float = Field(default=1, ge=0, le=1, allow_inf_nan=False)
+    preview_muted: bool = False
+    timeline_snap_enabled: bool = True
+    transcript_section: int = Field(default=0, ge=0, le=4)
+    subtitle_edit_mode: int = Field(default=0, ge=0, le=1)
+    asset_search_mode: Literal["files", "moments"] = "files"
+    export_advanced_open: bool = False
+    project_workspaces: dict[str, ProjectWorkspaceSettings] = Field(default_factory=dict)
     default_import_directory: str | None = None
     recent_project_paths: list[str] = Field(default_factory=list)
     favorite_resource_keys: list[str] = Field(default_factory=list)

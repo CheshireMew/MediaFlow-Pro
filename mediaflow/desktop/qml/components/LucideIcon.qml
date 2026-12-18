@@ -39,6 +39,7 @@ Image {
             "thumbnails": "grid-3x3",
             "large_thumbnails": "grid-2x2",
             "cut": "scissors",
+            "marker": "bookmark-plus",
             "delete": "trash-2",
             "previous": "step-back",
             "stop": "square",
@@ -80,6 +81,8 @@ Image {
             return '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>';
         case "scissors":
             return '<circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.8 14.8 20 20"/>';
+        case "bookmark-plus":
+            return '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/>';
         case "trash-2":
             return '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>';
         case "step-back":
@@ -98,6 +101,8 @@ Image {
             return '<circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/>';
         case "zoom-in":
             return '<circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/>';
+        case "fullscreen-exit":
+            return '<path d="m3 3 6 6"/><path d="M3 9h6V3"/><path d="m21 21-6-6"/><path d="M21 15h-6v6"/>';
         case "maximize":
             return '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>';
         case "x":

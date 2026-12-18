@@ -292,9 +292,11 @@ def test_project_cache_gate_uses_one_exact_inventory_for_both_limits(
     assert inventory_roots == [projects.resolve()]
 
 
+@pytest.mark.parametrize("shared_cache", (False, True))
 def test_small_project_cache_reservations_defer_only_a_bounded_global_inventory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    shared_cache: bool,
 ) -> None:
     unit = allocation_unit(tmp_path)
     projects = tmp_path / "runtime" / "cache" / "projects"
@@ -302,6 +304,9 @@ def test_small_project_cache_reservations_defer_only_a_bounded_global_inventory(
     other = projects / "other"
     other.mkdir(parents=True)
     (other / "existing.bin").write_bytes(b"x" * 100)
+    if shared_cache:
+        current.mkdir()
+        (current / "shared.bin").hardlink_to(other / "existing.bin")
     monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHE_MAX_BYTES", str(10 * unit))
     monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHES_MAX_BYTES", str(4096 * unit))
     monkeypatch.setenv("MEDIAFLOW_MINIMUM_FREE_BYTES", "1")
@@ -340,16 +345,21 @@ def test_small_project_cache_reservations_defer_only_a_bounded_global_inventory(
     assert "inventory_mode" not in initialized["all_projects"]
     assert deferred["all_projects"]["inventory_mode"] == ("bounded-deferred-global-inventory")
     assert deferred["all_projects"]["pending_reservation_bytes"] == 2 * unit
+    assert deferred["all_projects"]["current_managed_bytes"] == (3 if shared_cache else 2) * unit
     assert "inventory_mode" not in reconciled["all_projects"]
+    assert reconciled["all_projects"]["current_managed_bytes"] == 2 * unit
     assert inventory_roots == [
         projects.resolve(),
         current.resolve(),
         projects.resolve(),
     ]
     ledger = json.loads(cache_reservation_ledger_path().read_text(encoding="utf-8"))
-    assert ledger["observed_bytes"] == 2 * unit
+    assert ledger["observed_bytes"] == (3 if shared_cache else 2) * unit
     assert ledger["pending_bytes"] == 5 * unit
-    assert ledger["observed_by_project"] == {str(current.resolve()): unit, str(other.resolve()): unit}
+    assert ledger["observed_by_project"] == {
+        str(current.resolve()): (2 if shared_cache else 1) * unit,
+        str(other.resolve()): unit,
+    }
     assert len(ledger["reservations"]) == 3
 
     first_reservation.release()
@@ -358,6 +368,41 @@ def test_small_project_cache_reservations_defer_only_a_bounded_global_inventory(
     released = json.loads(cache_reservation_ledger_path().read_text(encoding="utf-8"))
     assert released["pending_bytes"] == 0
     assert released["reservations"] == {}
+
+
+def test_shared_cache_reconciles_its_upper_bound_before_refusing_capacity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unit = allocation_unit(tmp_path)
+    current = tmp_path / "runtime" / "cache" / "projects" / "current"
+    other = current.parent / "other"
+    current.mkdir(parents=True)
+    other.mkdir()
+    (current / "shared.bin").write_bytes(b"shared allocation")
+    (other / "alias.bin").hardlink_to(current / "shared.bin")
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHE_MAX_BYTES", str(10 * unit))
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHES_MAX_BYTES", str(2 * unit))
+    monkeypatch.setenv("MEDIAFLOW_MINIMUM_FREE_BYTES", "1")
+    monkeypatch.setattr(project_cache_budget, "PROJECT_CACHE_DEFERRED_RESERVATION_LIMIT_DIVISOR", 1)
+    _, seed = project_cache_budget._acquire_project_cache_budget(
+        current, expected_new_bytes=0, label="existing shared cache",
+    )
+    seed.release()
+
+    report, reservation = project_cache_budget._acquire_project_cache_budget(
+        current, expected_new_bytes=1, label="small preview",
+    )
+    assert "inventory_mode" not in report["all_projects"]
+    assert report["all_projects"]["current_managed_bytes"] == unit
+    assert report["all_projects"]["projected_managed_bytes"] == 2 * unit
+    reservation.release()
+
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHES_MAX_BYTES", str(unit))
+    with pytest.raises(RuntimeError, match="all project-derived caches"):
+        project_cache_budget._acquire_project_cache_budget(
+            current, expected_new_bytes=1, label="preview exceeding capacity",
+        )
 
 
 def test_concurrent_different_project_reservations_do_not_hold_or_cross_charge_the_lock(
@@ -427,6 +472,53 @@ def test_concurrent_different_project_reservations_do_not_hold_or_cross_charge_t
         reservation.release()
 
 
+def test_growing_cache_reservation_counts_realized_bytes_and_other_reservations_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unit = allocation_unit(tmp_path)
+    current = tmp_path / "runtime" / "cache" / "projects" / "current"
+    other = current.parent / "other"
+    current.mkdir(parents=True)
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHE_MAX_BYTES", str(10 * unit))
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHES_MAX_BYTES", str(12 * unit))
+    _, reservation = project_cache_budget._acquire_project_cache_budget(
+        current, expected_new_bytes=4 * unit, label="growing export",
+    )
+    _, competing = project_cache_budget._acquire_project_cache_budget(
+        other, expected_new_bytes=3 * unit, label="other producer",
+    )
+    try:
+        (current / "render.part").write_bytes(b"x" * (4 * unit))
+        report, refreshed = project_cache_budget._acquire_project_cache_budget(
+            current, expected_new_bytes=5 * unit, label="growing export",
+            replace_reservation=reservation,
+        )
+        assert refreshed is reservation
+        assert report["project"]["projected_managed_bytes"] == 9 * unit
+        assert report["all_projects"]["projected_managed_bytes"] == 12 * unit
+        ledger = json.loads(reservation.ledger_path.read_text(encoding="utf-8"))
+        assert len(ledger["reservations"]) == 2
+        with pytest.raises(RuntimeError, match="all project-derived caches"):
+            project_cache_budget._acquire_project_cache_budget(
+                current, expected_new_bytes=6 * unit, label="growing export",
+                replace_reservation=reservation,
+            )
+        unchanged = json.loads(reservation.ledger_path.read_text(encoding="utf-8"))
+        assert unchanged["reservations"][reservation.reservation_id]["bytes"] == 5 * unit
+        project_cache_budget._acquire_project_cache_budget(
+            current, expected_new_bytes=0, label="settled export",
+            replace_reservation=reservation,
+        )
+        with pytest.raises(ValueError, match="unrelated"):
+            project_cache_budget._acquire_project_cache_budget(
+                other, expected_new_bytes=unit, label="wrong project",
+                replace_reservation=reservation,
+            )
+    finally:
+        reservation.release()
+        competing.release()
+
+
 def test_operation_budget_checks_peak_without_claiming_user_owned_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -454,14 +546,10 @@ def test_operation_budget_checks_peak_without_claiming_user_owned_files(
 
 def test_download_and_proxy_estimates_cover_concurrent_outputs() -> None:
     audio = storage_estimates.estimate_download_peak_bytes(
-        60,
-        media_kind="audio",
-        resolution="audio",
+        {"duration": 60, "filesize": 1_000_000},
     )
     video = storage_estimates.estimate_download_peak_bytes(
-        60,
-        media_kind="video",
-        resolution="1080p",
+        {"duration": 60, "requested_formats": [{"filesize": 8_000_000}, {"filesize": 1_000_000}]},
     )
     one_proxy = storage_estimates.estimate_proxy_peak_bytes(60)
     two_proxies = storage_estimates.estimate_proxy_peak_bytes(60, output_count=2)
@@ -471,12 +559,69 @@ def test_download_and_proxy_estimates_cover_concurrent_outputs() -> None:
     assert two_proxies >= one_proxy * 2 - 1
     assert (
         storage_estimates.estimate_download_peak_bytes(
-            0,
-            media_kind="video",
-            resolution="best",
+            {"duration": 0, "height": 2160},
         )
         is None
     )
+
+
+def test_download_estimate_uses_selected_sizes_instead_of_a_resolution_bitrate() -> None:
+    info = {
+        "duration": 5218,
+        "height": 1080,
+        "tbr": 120_000,
+        "filesize": 900_000_000_000,
+        "formats": [{"height": 2160, "filesize": 900_000_000_000}],
+        "requested_formats": [{"filesize": 394_263_236}, {"filesize": 56_340_895}],
+    }
+    peak = storage_estimates.estimate_download_peak_bytes(info)
+    assert peak == 990_847_333
+    assert peak < 1024**3
+    assert storage_estimates.estimate_download_peak_bytes({"filesize": 450_604_131}) == peak
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, True, float("nan"), float("inf")])
+def test_unknown_download_size_does_not_invent_a_large_peak(value) -> None:
+    assert storage_estimates.estimate_download_peak_bytes(
+        {"duration": 5218, "height": 2160, "filesize": value},
+    ) is None
+
+
+def test_download_estimate_uses_measured_fallbacks_and_requires_every_selected_stream() -> None:
+    reserve = storage_estimates.DOWNLOAD_WORKING_RESERVE_BYTES
+    assert storage_estimates.estimate_download_peak_bytes(
+        {"duration": 10, "filesize": 1000, "filesize_approx": 999_000, "tbr": 999_000},
+    ) == 2050 + reserve
+    assert storage_estimates.estimate_download_peak_bytes(
+        {"filesize_approx": 1000},
+    ) == 2358 + reserve
+    assert storage_estimates.estimate_download_peak_bytes(
+        {"duration": 10, "tbr": 800},
+    ) == 2_562_500 + reserve
+    assert storage_estimates.estimate_download_peak_bytes(
+        {"duration": 10, "requested_formats": [{"filesize": 1000}, {}]},
+    ) is None
+    assert storage_estimates.estimate_download_peak_bytes(
+        {"entries": [{"filesize": 1000}, {"filesize": 2000}]},
+    ) == 5150 + reserve
+
+
+def test_operation_budget_distinguishes_full_peak_from_remaining_disk_growth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unit = allocation_unit(tmp_path)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(free=500 * unit))
+    report = storage_preflight.require_operation_storage_budget(
+        tmp_path, expected_new_bytes=100 * unit, operation_peak_bytes=900 * unit,
+        maximum_operation_bytes=1000 * unit, minimum_free_bytes=300 * unit, label="running download",
+    )
+    assert report["projected_free_bytes"] == 400 * unit
+    assert report["operation_peak_bytes"] == 900 * unit
+    with pytest.raises(RuntimeError, match="operation peak exceeds"):
+        storage_preflight.require_operation_storage_budget(
+            tmp_path, expected_new_bytes=100 * unit, operation_peak_bytes=1100 * unit,
+            maximum_operation_bytes=1000 * unit, minimum_free_bytes=300 * unit, label="running download",
+        )
 
 
 def test_storage_receipt_preserves_terminal_output_inventory(tmp_path: Path) -> None:

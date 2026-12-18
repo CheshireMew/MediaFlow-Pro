@@ -80,7 +80,15 @@ class EditorProjectDocumentCommands:
         return self._repository.events.iter_after_revision(revision)
 
     def has_pending_project_upgrade(self) -> bool:
-        return self._repository.events.has_pending_upgrade()
+        return self._repository.schema_upgraded or self._repository.events.has_pending_upgrade()
+
+    def acknowledge_project_upgrade(self) -> None:
+        if not self._repository.events.has_pending_upgrade():
+            self._repository.projects.acknowledge_schema_upgrade()
+        self._repository.enlist_transaction_publication(
+            on_commit=lambda: setattr(self._repository, "schema_upgraded", False),
+            on_rollback=lambda _error: None,
+        )
 
     def get_sequence(self, sequence_id: str) -> Sequence:
         return self._repository.sequences.get_sequence(sequence_id)

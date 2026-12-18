@@ -15,11 +15,15 @@ class AssetProjector(Projector[AssetProjectorContext]):
     def refresh_assets(self, *, refresh_timeline: bool = True) -> None:
         if not self._context.state.binding.current:
             self._context.models.assets.set_items([])
+            self._context.models.filtered_assets.set_project_directory(None)
             self._context.models.filtered_assets.set_extra_search_text({})
             self._context.models.asset_bins.set_items([])
             self._context.models.asset_moments.set_items([])
             return
         assets = self._context.state.binding.require_current().list_assets()
+        self._context.models.filtered_assets.set_project_directory(
+            self._context.state.binding.require_current().project_dir,
+        )
         bins = self._context.state.binding.require_current().list_asset_bins()
         available_ids = {asset.id for asset in assets}
         self._context.state.assets.thumbnail_paths = {

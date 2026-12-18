@@ -13,9 +13,12 @@ Rectangle {
     border.color: Theme.borderSubtle
     clip: true
     property real pixelsPerFrame: 3.0
+    readonly property alias scrollViewport: timelineFlick
     property string zoomSequenceId: ""
     property bool zoomAwaitingFirstContent: true
     property int playheadFrame: 0
+    property bool playbackActive: false
+    property bool previewLoading: false
     property int interactivePlayheadFrame: 0
     property bool playheadScrubbing: false
     property bool playheadSeekPending: false
@@ -48,6 +51,11 @@ Rectangle {
     signal createMulticamRequested
     signal openColorScopesRequested
     signal openVoiceoverRequested
+
+    Connections {
+        target: mediaflow.workspaceSequenceController
+        function onComparisonSeekRequested(frame) { root.seekToFrame(frame); }
+    }
 
     function boundedPlayheadFrame(frame) {
         return Math.max(0, Math.min(maxPlayheadFrame, Math.round(frame)));
@@ -122,11 +130,29 @@ Rectangle {
         if (sequenceId !== zoomSequenceId) {
             zoomSequenceId = sequenceId;
             zoomAwaitingFirstContent = mediaflow.workspaceViewController.timelineDurationFrames <= 0;
-            Qt.callLater(fitTimeline);
+            const project = mediaflow.workspaceSettingsController.projectViewState(
+                mediaflow.workspaceViewController.projectPath);
+            const saved = (project.sequences || {})[sequenceId];
+            if (saved && saved.timeline_zoom > 0) {
+                zoomAwaitingFirstContent = false;
+                Qt.callLater(function () { root.restoreView(saved); });
+            } else {
+                Qt.callLater(fitTimeline);
+            }
         } else if (zoomAwaitingFirstContent && mediaflow.workspaceViewController.timelineDurationFrames > 0) {
             zoomAwaitingFirstContent = false;
             Qt.callLater(fitTimeline);
         }
+    }
+
+    function restoreView(saved) {
+        if (saved.timeline_zoom > 0)
+            pixelsPerFrame = Math.max(minimumPixelsPerFrame, Math.min(12, saved.timeline_zoom));
+        timelineFlick.contentX = Math.max(0, Math.min(saved.timeline_scroll_x || 0,
+            timelineFlick.contentWidth - timelineFlick.width));
+        timelineFlick.contentY = Math.max(0, Math.min(saved.timeline_scroll_y || 0,
+            timelineFlick.contentHeight - timelineFlick.height));
+        timelineFlick.repaintRuler();
     }
 
     function seekToFrame(frame) {

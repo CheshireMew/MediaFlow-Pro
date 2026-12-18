@@ -7,8 +7,7 @@ set "EXIT_CODE=%ERRORLEVEL%"
 
 if not "%EXIT_CODE%"=="0" (
     echo.
-    echo MediaFlow Pro failed to start. Exit code: %EXIT_CODE%
-    pause
+    echo MediaFlow Pro exited with code %EXIT_CODE%.
 )
 
 exit /b %EXIT_CODE%

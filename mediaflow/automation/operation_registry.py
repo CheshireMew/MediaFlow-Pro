@@ -191,6 +191,12 @@ WEB = ("project-editing", "editable-web-media")
 
 
 OPERATIONS: dict[str, OperationDefinition] = {
+    "timeline.cut.apply": _write(
+        timeline_models.TimelineCutApplyArguments,
+        timeline_models.TimelineCutApplyResult,
+        timeline.apply_timeline_cuts,
+        reversible=True,
+    ),
     "download.analyze": _write(
         download_models.DownloadAnalyzeArguments,
         delivery_models.TaskReceiptResult,
@@ -255,6 +261,11 @@ OPERATIONS: dict[str, OperationDefinition] = {
         common_models.EmptyArguments,
         project_models.ProjectSnapshotResult,
         project.inspect_project,
+    ),
+    "project.rename": _write(
+        project_models.ProjectRenameArguments,
+        project_models.ProjectRenameResult,
+        project.rename_project,
     ),
     "project.upgrade": _write(
         common_models.EmptyArguments,
@@ -853,6 +864,18 @@ OPERATIONS: dict[str, OperationDefinition] = {
         language_models.SubtitleListResult,
         language_audio.list_subtitles,
     ),
+    "subtitle.cut.apply": _write(
+        language_models.SubtitleCutApplyArguments,
+        language_models.SubtitleListResult,
+        language_audio.apply_subtitle_cuts,
+        reversible=True,
+    ),
+    "subtitle.placements.replace": _write(
+        language_models.SubtitlePlacementsReplaceArguments,
+        language_models.SubtitlePlacementsReplaceResult,
+        language_audio.replace_subtitle_placements,
+        reversible=True,
+    ),
     "subtitle.segment.update": _write(
         language_models.SubtitleSegmentUpdateArguments,
         language_models.SubtitleSegmentResult,
@@ -1087,6 +1110,12 @@ OPERATIONS: dict[str, OperationDefinition] = {
         delivery_models.TaskResumeArguments,
         delivery_models.TaskReceiptResult,
         tasks.resume_task,
+        task_backed=True,
+    ),
+    "task.retry": _write(
+        delivery_models.TaskRetryArguments,
+        delivery_models.TaskReceiptResult,
+        tasks.retry_task,
         task_backed=True,
     ),
     "web.import": _write(

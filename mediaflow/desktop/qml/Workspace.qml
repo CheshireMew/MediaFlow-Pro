@@ -46,6 +46,7 @@ Rectangle {
                 || root.Window.window.projectVersionsVisible
                 || root.Window.window.shortcutReferenceVisible))
     readonly property bool shortcutsEnabled: !root.textInputActive
+        && !previewViewport.videoFullscreen
         && !previewPanel.webInputActive
         && !root.modalOpen
     readonly property bool navigationShortcutsEnabled: root.shortcutsEnabled && !root.controlInputActive
@@ -128,6 +129,7 @@ Rectangle {
             ? true : Boolean(layout.inspector_panel_visible);
         root.timelinePanelVisible = layout.timeline_visible === undefined
             ? true : Boolean(layout.timeline_visible);
+        root.maximizedPanel = String(layout.maximized_panel || "");
     }
 
     function setWorkspaceLayoutPreset(preset) {
@@ -173,9 +175,16 @@ Rectangle {
 
     function togglePanelMaximized(panel) {
         root.maximizedPanel = root.maximizedPanel === panel ? "" : String(panel);
+        root.persistPanelLayout();
     }
 
     Component.onCompleted: root.syncWorkspaceLayout()
+
+    WorkspaceMemory {
+        workspace: root
+        previewPanel: root.tourPreviewPanel
+        timeline: root.tourTimelinePanel
+    }
 
     Connections {
         target: mediaflow.workspaceSettingsController
@@ -200,7 +209,7 @@ Rectangle {
         return 0;
     }
     function toggleFullscreen() {
-        previewViewport.toggleFullscreen();
+        previewViewport.toggleWindowFullscreen();
     }
     function playPreview() {
         previewViewport.playPreviewFrom(root.previewMode === "source"
@@ -236,7 +245,8 @@ Rectangle {
             Math.round(timelinePanelHeight),
             root.toolPanelVisible,
             root.inspectorPanelVisible,
-            root.timelinePanelVisible);
+            root.timelinePanelVisible,
+            root.maximizedPanel);
     }
 
     function openMediaImportDialog() {
@@ -264,7 +274,7 @@ Rectangle {
                 ++index) {
             const sequence = mediaflow.workspaceViewController.sequencesModel.get(index);
             if (String(sequence.sequenceId)
-                    === String(mediaflow.workspaceViewController.activeSequenceId))
+                    === String(mediaflow.workspaceViewController.selectedSequenceId))
                 return String(sequence.displayName);
         }
         return qsTr("时间线");
@@ -368,7 +378,7 @@ Rectangle {
                                     || status === Loader.Ready
                                 sourceComponent: TranscriptWorkspace {
                                     playheadFrame: previewPanel.programFrame
-                                    playbackActive: root.previewMode === "program" && previewViewport.playing
+                                    playbackActive: root.previewMode === "program" && previewViewport.playbackActive
                                     onImportRequested: root.openMediaImportDialog()
                                     onSeekRequested: function (frame) {
                                         previewPanel.seekProgram(frame);
@@ -595,6 +605,8 @@ Rectangle {
                 Layout.minimumHeight: root.maximizedPanel === "timeline"
                     ? 0 : Theme.workspaceTimelineMinimumHeight
                 playheadFrame: previewPanel.programFrame
+                playbackActive: previewViewport.playbackActive
+                previewLoading: previewViewport.loading
                 shortcutsEnabled: root.shortcutsEnabled
                 onPlayheadScrubbingChanged: {
                     if (timeline.playheadScrubbing)

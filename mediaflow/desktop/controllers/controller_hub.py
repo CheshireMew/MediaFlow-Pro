@@ -109,6 +109,7 @@ class EditorControllers(QObject):
         self.language_settings = LanguageSettingsController(language_settings_scope(self.session))
         self.download_settings = DownloadSettingsController(download_settings_scope(self.session))
         self.workspace_settings = WorkspaceSettingsController(workspace_settings_scope(self.session))
+        self.session.lifecycle.add_unbind_handler(self.workspace_settings.prepareProjectUnbind)
         self.media = MediaController(media)
         self.session.lifecycle.add_unbind_handler(self.media.prepare_project_unbind)
         self.resources = ResourceLibraryController(media)
@@ -280,4 +281,6 @@ class EditorControllers(QObject):
     automationController = Property(QObject, lambda self: self.automation, constant=True)
 
     def shutdown(self) -> None:
+        self.settings.flush_draft()
+        self.workspace_settings.prepareProjectUnbind()
         self.workspace_project.shutdown()

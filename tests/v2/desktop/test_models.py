@@ -285,6 +285,48 @@ def test_filmstrip_idle_delay_keeps_large_timeline_work_behind_edits() -> None:
     assert filmstrip_idle_delay_ms(50_000) == FILMSTRIP_MAX_IDLE_MS
 
 
+def test_playback_cancels_filmstrip_and_rejects_its_late_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qapp: QCoreApplication,
+) -> None:
+    controllers = EditorControllers()
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def render(*_args, **kwargs):
+        calls.append(kwargs)
+        started.set()
+        assert release.wait(5)
+        return [{"clipId": "late", "timelineFrame": 0, "sourceFrame": 0, "path": "late.jpg"}]
+
+    try:
+        controllers.session.lifecycle.create_and_open(tmp_path, "Filmstrip Playback")
+        monkeypatch.setattr(controllers.session._api, "timeline_filmstrip_paths", render)
+        view = controllers.timeline_view
+        view.requestFilmstrip(0, 100, 1.0, 46)
+        assert started.wait(2)
+        pending = controllers.session.state.requests.filmstrip_future
+        assert pending is not None
+        view.setFilmstripPlaybackActive(True)
+        view.requestFilmstrip(100, 200, 1.0, 46)
+        assert controllers.session.state.requests.filmstrip_future is None
+        assert len(calls) == 1
+        release.set()
+        pending.result(timeout=2)
+        qapp.processEvents()
+        assert controllers.session.state.presentation.filmstrip_frames == {}
+        view.setFilmstripPlaybackActive(False)
+        view.requestFilmstrip(100, 200, 1.0, 46)
+        resumed = controllers.session.state.requests.filmstrip_future
+        assert resumed is not None
+        resumed.result(timeout=2)
+        assert len(calls) == 2
+    finally:
+        release.set()
+        controllers.shutdown()
+
+
 def test_keyed_model_update_does_not_require_a_full_projection() -> None:
     model = DictListModel(["id", "value"])
     model.set_items(
@@ -405,9 +447,12 @@ def test_maximum_desktop_project_root_can_construct_default_export_paths(
     assert utf16_units(str(short_output)) <= 240
 
 
+@pytest.mark.parametrize("fail_on_exec", [False, True])
 def test_desktop_main_configures_surface_and_webengine_before_application(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    qapp,
+    fail_on_exec: bool,
 ) -> None:
     from mediaflow.desktop import app as desktop_app
 
@@ -427,8 +472,12 @@ def test_desktop_main_configures_surface_and_webengine_before_application(
 
         def exec(self) -> int:
             calls.append("exec")
+            if fail_on_exec:
+                raise RuntimeError("controlled desktop event loop failure")
             return 0
 
+    engine = QObject(qapp)
+    engine.destroyed.connect(lambda: calls.append("engine-destroyed"))
     controllers = SimpleNamespace(
         shutdown=lambda: None,
         workspace=SimpleNamespace(openProject=lambda _path: None),
@@ -468,15 +517,20 @@ def test_desktop_main_configures_surface_and_webengine_before_application(
     monkeypatch.setattr(
         desktop_app,
         "create_engine",
-        lambda _app, _api, **_kwargs: (SimpleNamespace(), controllers),
+        lambda _app, _api, **_kwargs: (engine, controllers),
     )
     monkeypatch.setattr(sys, "argv", ["mediaflow"])
 
-    assert desktop_app.main() == 0
+    if fail_on_exec:
+        with pytest.raises(RuntimeError, match="controlled desktop event loop failure"):
+            desktop_app.main()
+    else:
+        assert desktop_app.main() == 0
     assert calls.index(("settings", settings_path)) < calls.index(("surface", startup_settings))
     assert calls.index(("surface", startup_settings)) < calls.index("webengine")
     assert calls.index("webengine") < calls.index("application")
     assert calls.index("application") < calls.index("editor-service-client")
+    assert calls.index("exec") < calls.index("engine-destroyed")
     assert (runtime_root / "logs" / "mediaflow.log").is_file()
     assert not any(
         getattr(handler, "_mediaflow_application_log", False)
@@ -617,6 +671,274 @@ def test_window_state_persists_normal_geometry_and_maximized_flag() -> None:
         assert controllers.settings.settingsData["windowMaximized"] is True
     finally:
         controllers.shutdown()
+
+
+def test_remember_recent_preserves_all_projects_in_a_series(tmp_path: Path) -> None:
+    settings = DesktopSettingsRepository().load()
+    roots = [tmp_path / f"Series {index:02d}" for index in range(35)]
+    settings.ui.recent_project_paths = [str(root) for root in roots]
+    state = SimpleNamespace(desktop_settings=settings)
+    refreshes = []
+    errors = []
+
+    def commit(candidate):
+        state.desktop_settings = candidate
+
+    context = SimpleNamespace(
+        parent=QObject(), state=state, commit=commit,
+        refresh_recent_projects=lambda: refreshes.append(True),
+        updates=SimpleNamespace(report_error=errors.append),
+    )
+    lifecycle = ProjectLifecycle(context)
+    lifecycle.remember_recent(roots[20])
+    assert state.desktop_settings.ui.recent_project_paths == [
+        str(roots[20]), *(str(root) for root in roots if root != roots[20]),
+    ]
+    lifecycle.remember_recent(tmp_path / "Next project")
+    assert len(state.desktop_settings.ui.recent_project_paths) == 36
+    assert set(map(str, roots)) <= set(state.desktop_settings.ui.recent_project_paths)
+    assert len(refreshes) == 2
+    assert errors == []
+
+
+def test_home_refreshes_after_external_settings_replacements(tmp_path: Path, qtbot) -> None:
+    roots = [tmp_path / name for name in ("test-project", "user-project")]
+    for root in roots:
+        with ProjectRepository.create(root, root.name) as repository:
+            if root == roots[0]:
+                project = repository.projects.get_project()
+                TaskRepository(repository).create(Task(
+                    project_id=project.id, sequence_id=project.main_sequence_id,
+                    command=ImportAssetCommand(source_path=str(tmp_path / "missing.mp4")),
+                    status=TaskStatus.FAILED, error="test failure",
+                ))
+    external = DesktopSettingsRepository()
+    settings = external.load()
+    settings.ui.recent_project_paths = [str(root) for root in roots]
+    external.save(settings)
+    controllers = EditorControllers(application=DesktopPresentationApplication(EditorApplication()))
+    errors = []
+    controllers.session.events.errorOccurred.connect(errors.append)
+    try:
+        controllers.session.projectors.workspace.refresh_recent_projects()
+        qtbot.waitUntil(lambda: controllers.workspace.recentProjectsModel.rowCount() == 2, timeout=5000)
+        assert controllers.workspace.homeSummary["failedTaskCount"] == 1
+
+        settings.ui.recent_project_paths = [str(roots[1])]
+        external.save(settings)
+        qtbot.waitUntil(lambda: controllers.workspace.recentProjectsModel.rowCount() == 1, timeout=5000)
+        assert controllers.workspace.recentProjectsModel.get(0)["path"] == str(roots[1])
+        assert controllers.workspace.homeSummary["failedTaskCount"] == 0
+
+        # A second atomic replacement must still be observed after Qt drops the old file watch.
+        settings.ui.recent_project_paths = []
+        external.save(settings)
+        qtbot.waitUntil(lambda: controllers.workspace.recentProjectsModel.rowCount() == 0, timeout=5000)
+        controllers.workspace_settings.saveWindowState(1200, 800, False)
+        persisted = DesktopSettingsRepository().load()
+        assert persisted.ui.recent_project_paths == []
+        assert persisted.ui.window_width == 1200
+        assert errors == []
+    finally:
+        controllers.shutdown()
+
+
+def test_home_updates_when_a_recent_project_moves_and_returns(tmp_path: Path, qtbot) -> None:
+    root = tmp_path / "recent"
+    with ProjectRepository.create(root, "Recent project"):
+        pass
+    external = DesktopSettingsRepository()
+    settings = external.load()
+    settings.ui.recent_project_paths = [str(root)]
+    external.save(settings)
+    controllers = EditorControllers(application=DesktopPresentationApplication(EditorApplication()))
+    try:
+        controllers.session.projectors.workspace.refresh_recent_projects()
+        model = controllers.workspace.recentProjectsModel
+        qtbot.waitUntil(lambda: model.rowCount() == 1, timeout=5000)
+        assert model.get(0)["available"] is True
+        moved = tmp_path / "moved"
+        root.rename(moved)
+        qtbot.waitUntil(lambda: model.get(0)["available"] is False, timeout=5000)
+        moved.rename(root)
+        qtbot.waitUntil(lambda: model.get(0)["available"] is True, timeout=5000)
+    finally:
+        controllers.shutdown()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_desktop_reads_settings_changed_before_the_file_watch_is_installed(tmp_path: Path, qtbot) -> None:
+    application = DesktopPresentationApplication(EditorApplication())
+    external = DesktopSettingsRepository()
+    settings = external.load()
+    settings.ui.recent_project_paths = [str(tmp_path / "recent")]
+    external.save(settings)
+    controllers = EditorControllers(application=application)
+    try:
+        qtbot.waitUntil(lambda: controllers.workspace.recentProjectsModel.rowCount() == 1, timeout=5000)
+        assert (
+            controllers.session.state.desktop_settings.ui.recent_project_paths
+            == settings.ui.recent_project_paths
+        )
+    finally:
+        controllers.shutdown()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_external_settings_reload_recovers_from_a_temporary_read_failure(monkeypatch, qtbot) -> None:
+    application = DesktopPresentationApplication(EditorApplication())
+    original_reload = application.reload_desktop_settings
+    calls = 0
+
+    def fail_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("temporary settings read failure")
+        return original_reload()
+
+    monkeypatch.setattr(application, "reload_desktop_settings", fail_once)
+    controllers = EditorControllers(application=application)
+    errors = []
+    controllers.session.events.errorOccurred.connect(errors.append)
+    try:
+        external = DesktopSettingsRepository()
+        settings = external.load()
+        settings.ui.theme = "high_contrast"
+        external.save(settings)
+        qtbot.waitUntil(
+            lambda: controllers.session.state.desktop_settings.ui.theme == "high_contrast", timeout=5000,
+        )
+        assert calls == 2
+        assert len(errors) == 1 and "将自动重试" in errors[0]
+    finally:
+        controllers.shutdown()
+        controllers.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_window_save_before_reload_preserves_external_cleanup_and_refreshes_home(qtbot) -> None:
+    external = DesktopSettingsRepository()
+    settings = external.load()
+    settings.ui.recent_project_paths = ["test-project"]
+    external.save(settings)
+    controllers = EditorControllers()
+    errors = []
+    controllers.session.events.errorOccurred.connect(errors.append)
+    try:
+        controllers.session.projectors.workspace.refresh_recent_projects()
+        qtbot.waitUntil(lambda: controllers.workspace.recentProjectsModel.rowCount() == 1, timeout=5000)
+        settings.ui.recent_project_paths = []
+        external.save(settings)
+
+        # Save before the event loop can deliver the file notification.
+        controllers.workspace_settings.saveWindowState(1200, 800, False)
+        qtbot.waitUntil(lambda: controllers.workspace.recentProjectsModel.rowCount() == 0, timeout=5000)
+        assert DesktopSettingsRepository().load().ui.recent_project_paths == []
+        assert controllers.session.state.desktop_settings.ui.window_width == 1200
+        assert errors == []
+    finally:
+        controllers.shutdown()
+
+
+def test_external_settings_reload_keeps_unsaved_workspace_preferences(tmp_path: Path, qtbot) -> None:
+    controllers = EditorControllers(application=DesktopPresentationApplication(EditorApplication()))
+    errors = []
+    controllers.session.events.errorOccurred.connect(errors.append)
+    try:
+        # A no-change file notification still replaces the API's document.
+        # Later local edits must belong to that new instance before a reload.
+        controllers.session.settings_persistence._reload_desktop_settings()
+        controllers.workspace_settings.rememberPanelPreference("transcript_section", 1)
+        controllers.workspace_settings.rememberPanelPreference("subtitle_edit_mode", 1)
+        controllers.workspace_settings.rememberProjectView(str(tmp_path / "project"), "main", {
+            "sequence": {"playhead_frame": 250},
+        })
+        controllers.workspace_settings.rememberPlaybackView(.4, .4, True, False)
+        external = DesktopSettingsRepository()
+        settings = external.load()
+        settings.ui.theme = "high_contrast"
+        external.save(settings)
+
+        qtbot.waitUntil(
+            lambda: controllers.session.state.desktop_settings.ui.theme == "high_contrast", timeout=5000,
+        )
+        assert controllers.workspace_settings.projectViewState(str(tmp_path / "project"))[
+            "sequences"
+        ]["main"]["playhead_frame"] == 250
+        assert controllers.workspace_settings.playbackViewPreferences()["volume"] == .4
+        assert controllers.workspace_settings.panelViewPreferences()["transcript_section"] == 1
+        assert controllers.workspace_settings.panelViewPreferences()["subtitle_edit_mode"] == 1
+        controllers.workspace_settings.flushWorkspaceState()
+        persisted = DesktopSettingsRepository().load()
+        assert persisted.ui.theme == "high_contrast"
+        assert persisted.ui.preview_volume == .4
+        assert persisted.ui.transcript_section == 1
+        assert persisted.ui.subtitle_edit_mode == 1
+        assert errors == []
+    finally:
+        controllers.shutdown()
+
+
+def test_preview_playback_rate_is_saved_immediately_and_restored_for_a_new_session() -> None:
+    controllers = EditorControllers()
+    try:
+        controllers.workspace_settings.setPreviewPlaybackRate(1.75)
+        assert controllers.workspace.previewPlaybackRate == 1.75
+        assert DesktopSettingsRepository().load().ui.preview_playback_rate == 1.75
+        controllers.workspace_settings.saveWindowState(1024, 640, False)
+        assert DesktopSettingsRepository().load().ui.preview_playback_rate == 1.75
+    finally:
+        controllers.shutdown()
+    reopened = EditorControllers()
+    try:
+        assert reopened.workspace.previewPlaybackRate == 1.75
+    finally:
+        reopened.shutdown()
+
+
+def test_workspace_memory_keeps_projects_and_sequences_separate_and_flushes_on_shutdown(
+    tmp_path: Path,
+) -> None:
+    controllers = EditorControllers()
+    first = str(tmp_path / "first")
+    second = str(tmp_path / "second")
+    try:
+        controllers.workspace_settings.rememberProjectView(first, "after", {
+            "active_mode": "transcript", "sequence": {"playhead_frame": 500, "timeline_zoom": 1.5},
+        })
+        controllers.workspace_settings.rememberProjectView(first, "before", {
+            "sequence": {"playhead_frame": 800, "preview_zoom": 2},
+        })
+        controllers.workspace_settings.rememberProjectView(second, "main", {
+            "sequence": {"playhead_frame": 20},
+        })
+        controllers.workspace_settings.rememberPlaybackView(.4, .4, True, False)
+        for name, value in {"transcript_section": 3, "subtitle_edit_mode": 1,
+                            "asset_search_mode": "moments", "export_advanced_open": True}.items():
+            controllers.workspace_settings.rememberPanelPreference(name, value)
+    finally:
+        controllers.shutdown()
+    reopened = EditorControllers()
+    try:
+        first_view = reopened.workspace_settings.projectViewState(first)
+        assert first_view["active_sequence_id"] == "before"
+        assert first_view["active_mode"] == "transcript"
+        assert first_view["sequences"]["after"]["playhead_frame"] == 500
+        assert first_view["sequences"]["before"]["playhead_frame"] == 800
+        second_view = reopened.workspace_settings.projectViewState(second)
+        assert second_view["sequences"]["main"]["playhead_frame"] == 20
+        assert reopened.workspace_settings.playbackViewPreferences() == {
+            "volume": .4, "volume_before_mute": .4, "muted": True, "snap_enabled": False,
+        }
+        assert reopened.workspace_settings.panelViewPreferences() == {
+            "transcript_section": 3, "subtitle_edit_mode": 1,
+            "asset_search_mode": "moments", "export_advanced_open": True,
+        }
+    finally:
+        reopened.shutdown()
 
 
 def test_dubbing_transcription_infers_the_only_audio_track(
@@ -1344,7 +1666,7 @@ def test_dict_list_model_rejects_rows_that_do_not_match_qml_roles() -> None:
         model.set_items([{"sequenceId": "main", "name": "Main"}])
 
 
-def test_asset_filter_model_is_the_shared_search_boundary_for_all_views() -> None:
+def test_asset_filter_model_is_the_shared_search_boundary_for_all_views(tmp_path: Path) -> None:
     assets = AssetListModel()
     assets.set_items(
         [
@@ -1381,6 +1703,33 @@ def test_asset_filter_model_is_the_shared_search_boundary_for_all_views() -> Non
     filtered.set_bin_scope("__unfiled__", set())
     assert filtered.rowCount() == 1
     assert assets.get(filtered.mapToSource(filtered.index(0, 0)).row())["assetId"] == "one"
+
+    project_dir = tmp_path / "Project"
+    generated_path = Path("generated/portable-timeline/0123456789abcdef/background.bmp")
+    background = {
+        **assets.get(1), "assetId": "generated-background", "kind": "image",
+        "name": "background.bmp", "path": str(project_dir / generated_path),
+        "binId": "", "width": 2, "height": 2, "searchText": "background.bmp image",
+    }
+    user_image = {**background, "assetId": "user-image", "path": str(tmp_path / "background.bmp")}
+    rows = [assets.get(0), background, user_image]
+    filtered.set_bin_scope("", set())
+    filtered.set_project_directory(project_dir)
+    assets.set_items(rows)
+    assert filtered.rowCount() == 2
+    assert assets.rowCount() == 3
+    assert assets.findRow("assetId", "generated-background") == 1
+    filtered.setSearchText("background")
+    assert filtered.rowCount() == 1
+    assert assets.get(filtered.mapToSource(filtered.index(0, 0)).row())["assetId"] == "user-image"
+    # Thumbnail refreshes and project-relative paths retain the filter.
+    rows[1] = {**background, "path": str(generated_path), "previewUrl": "file:///thumbnail.png"}
+    assets.set_items(rows)
+    assert filtered.rowCount() == 1
+    filtered.setSearchText("")
+    assert filtered.rowCount() == 2
+    filtered.set_project_directory(None)
+    assert filtered.rowCount() == 3
 
 
 def test_source_monitor_uses_real_graph_range_insertion_and_requested_frame(
@@ -1432,6 +1781,42 @@ def test_source_monitor_uses_real_graph_range_insertion_and_requested_frame(
         )
         assert first_capture.is_file() and second_capture.is_file()
         assert first_capture.read_bytes() != second_capture.read_bytes()
+    finally:
+        controllers.shutdown()
+
+
+@pytest.mark.parametrize("newer_action", ["open_another_asset", "close_monitor"])
+def test_source_monitor_does_not_publish_a_superseded_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newer_action: str, qapp,
+) -> None:
+    application = EditorApplication()
+    source = Path(__file__).resolve().parents[2] / "fixtures/media-timeline-v1-project/sources/moving.mp4"
+    project = application.create_project(tmp_path / "Monitor Requests", "Monitor Requests")
+    first = project.import_external_asset(source, expected_kind=AssetKind.VIDEO)
+    second_source = tmp_path / "second.mp4"
+    second_source.write_bytes(source.read_bytes())
+    second = project.import_external_asset(second_source, expected_kind=AssetKind.VIDEO)
+    desktop_application = DesktopPresentationApplication(application)
+    controllers = EditorControllers(application=desktop_application)
+    original = desktop_application.write_asset_preview_snapshot
+    reentered = False
+
+    def prepare(project_dir, sequence_id, asset_id):
+        nonlocal reentered
+        if asset_id == first.id and not reentered:
+            reentered = True
+            if newer_action == "open_another_asset":
+                controllers.media.openSourceMonitor(second.id)
+            else:
+                controllers.media.closeSourceMonitor()
+        return original(project_dir, sequence_id, asset_id)
+
+    try:
+        controllers.session.lifecycle.replace(desktop_application.adapt_project(project))
+        monkeypatch.setattr(desktop_application, "write_asset_preview_snapshot", prepare)
+        controllers.media.openSourceMonitor(first.id)
+        expected = second.id if newer_action == "open_another_asset" else ""
+        assert controllers.media.sourceMonitorData["assetId"] == expected
     finally:
         controllers.shutdown()
 
@@ -1810,7 +2195,10 @@ def test_default_export_uses_project_folder_and_avoids_existing_names(
         sequence_id = controllers.session.state.binding.active_sequence_id
         saved = current.get_sequence(sequence_id).export_preset
         assert saved.video_processing == "cpu" and saved.quality_check_profile == "screen_recording"
-        current.save_sequence_export_preset(sequence_id, saved.model_copy(update={"subtitle_burn_in": [SubtitleBurnIn(track_id=subtitles.id)]}))
+        current.save_sequence_export_preset(
+            sequence_id,
+            saved.model_copy(update={"subtitle_burn_in": [SubtitleBurnIn(track_id=subtitles.id)]}),
+        )
         changed = style.model_copy(update={"font_size": 34})
         controllers.session.state.binding.timeline.set_subtitle_track_style(subtitles.id, changed)
         assert controllers.export.exportPresetData["subtitle_burn_in"][0]["style"] is None
@@ -1955,6 +2343,35 @@ def test_desktop_task_creation_does_not_overwrite_a_reentrant_newer_event(
         row = controllers.tasks.tasksModel.get(0)
         assert row["taskId"] == pending.id
         assert row["status"] == "failed"
+    finally:
+        controllers.shutdown()
+
+
+@pytest.mark.parametrize("entry", ["create", "start"])
+def test_task_start_response_does_not_restore_tasks_from_a_previous_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qapp, entry: str,
+) -> None:
+    controllers = EditorControllers(application=DesktopPresentationApplication(EditorApplication()))
+    try:
+        controllers.workspace_project.createProject(str(tmp_path), "Old Task Project")
+        session = controllers.session
+        current = session.state.binding.require_current()
+        command = AnalyzeDownloadCommand(url="https://example.invalid/media")
+        pending = Task(
+            id="old-project-task", project_id=current.get_project().id,
+            sequence_id=session.state.binding.active_sequence_id, command=command,
+        )
+
+        def switch_while_waiting(*_args, **_kwargs):
+            controllers.workspace_project.createProject(str(tmp_path), "New Task Project")
+            return pending
+
+        monkeypatch.setattr(current, "start_task", switch_while_waiting)
+        returned = getattr(session.tasks, entry)(command)
+        assert session.state.binding.require_current().get_project().name == "New Task Project"
+        assert not session.state.tasks.items
+        assert controllers.tasks.tasksModel.rowCount() == 0
+        assert returned == (pending if entry == "create" else None)
     finally:
         controllers.shutdown()
 

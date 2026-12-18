@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from mediaflow.automation.operation_context import OperationContext
+from mediaflow.domain.edit_comparison import CutFrameRange
 from mediaflow.domain.enums import (
     ExportFormat,
     MaskShapeKind,
@@ -32,6 +33,15 @@ from mediaflow.domain.timeline import (
 
 def get_timeline(context: OperationContext) -> dict:
     return {"timeline": context.project.timeline(context.sequence_id()).state}
+
+
+def apply_timeline_cuts(context: OperationContext) -> dict:
+    sequence_id = context.sequence_id()
+    before = context.project.apply_timeline_cuts(
+        sequence_id,
+        [CutFrameRange.model_validate(item) for item in context.required("ranges")],
+    )
+    return {"before_sequence": before, "timeline": context.project.timeline(sequence_id).state}
 
 
 def inspect_portable_timeline(context: OperationContext) -> dict:

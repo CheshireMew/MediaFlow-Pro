@@ -39,6 +39,16 @@
 
 可使用 `.\scripts\run_quality.ps1 --dry-run` 预览实际命令。CI 与本地入口共同消费 `scripts/ci/quality_plan.py`：文档、许可证和纯元数据使用维护级检查，代码、配置和测试使用核心级检查。只有项目所有者明确要求完整验收时，才使用 `--scope full` 或手动选择 CI 的 `full`；不设置定时完整回归。完整运行的并发可用 `--max-runtime-workers 1` 限制。
 
+播放性能需要同时覆盖完整编辑器与后台媒体工作。复现长视频、多次切剪前/剪后、倍速、源监视器和快速定位时，可运行下面的专用检查。它只复制工程数据库并引用原素材，所有设置和编码产物留在指定测试目录；可选的 `--background-source` 应引用已有的小型测试视频，不要复制整份媒体或依赖环境。
+
+```powershell
+& $env:MEDIAFLOW_PYTHON -m scripts.verify_editor_playback_performance `
+  --project <现有项目目录> --root <本次测试目录> `
+  --background-source <已有测试视频>
+```
+
+检查会保存实际倍速、画面尺寸、定位耗时、画面间隔、界面响应、重复切换后的内存与句柄变化，以及退出后服务是否结束。单独验证底层播放器或大工程编辑开销时，继续使用 `scripts.verify_preview_performance` 和 `scripts.verify_performance`；只有与改动有关时才运行，不为日常改动追加全套性能测试。
+
 ## Pull Request
 
 提交 PR 前请确认：

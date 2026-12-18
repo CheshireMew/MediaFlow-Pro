@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -28,8 +30,7 @@ from .platform_media import PlatformMediaResolver
 from .runtime_paths import RuntimePaths
 from .runtime_tools import prepare_ytdlp_import
 from .storage_budget import require_download_budget
-from .storage_estimates import estimate_download_peak_bytes
-from .storage_policy import load_storage_policy
+from .storage_estimates import DOWNLOAD_WORKING_RESERVE_BYTES, estimate_download_peak_bytes
 from .storage_receipts import finalize_storage_receipt, start_storage_receipt, storage_terminal_status
 from .storage_roots import download_staging_ownership
 from .youtube_runtime import youtube_runtime_options
@@ -58,6 +59,48 @@ def _youtube_dl(
             return super().urlopen(request)
 
     return CancellableYoutubeDL(options)
+
+
+class _DownloadStorageGuard:
+    """Check additional free space and this operation's full peak separately."""
+
+    def __init__(self, output_dir: Path, staging_root: Path, peak: int | None, label: str):
+        self.output_dir = output_dir
+        self.staging_root = staging_root
+        self.peak = peak or DOWNLOAD_WORKING_RESERVE_BYTES
+        self.label = label
+        self.last_check = 0.0
+
+    def check(self, event: dict[str, Any] | None = None, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_check < 0.5:
+            return
+        self.last_check = now
+        observed = sum(path.stat().st_size for path in self.staging_root.rglob("*") if path.is_file())
+        total = (event or {}).get("total_bytes") or (event or {}).get("total_bytes_estimate")
+        downloaded = (event or {}).get("downloaded_bytes") or 0
+        remaining = 0
+        if (
+            isinstance(total, (int, float)) and not isinstance(total, bool)
+            and math.isfinite(total) and total > 0
+            and isinstance(downloaded, (int, float)) and math.isfinite(downloaded)
+        ):
+            remaining = max(0, math.ceil(total - downloaded))
+        if event is not None:
+            # The hook runs for each component stream, including transfers
+            # without Content-Length. Reserve for the bytes observed so far
+            # and one remux output, then recheck as the transfer grows.
+            self.peak = max(
+                self.peak,
+                math.ceil((observed + remaining) * 2.05) + DOWNLOAD_WORKING_RESERVE_BYTES,
+            )
+        self.peak = max(self.peak, observed + DOWNLOAD_WORKING_RESERVE_BYTES)
+        require_download_budget(
+            self.output_dir,
+            expected_new_bytes=max(0, self.peak - observed),
+            operation_peak_bytes=self.peak,
+            label=self.label,
+        )
 
 
 class YtDlpDownloadService:
@@ -160,18 +203,21 @@ class YtDlpDownloadService:
         # starting network traffic.  The download itself is isolated from the
         # user-visible destination until every requested file is complete.
         self._output_template(output_dir, request)
-        estimated_peak = estimate_download_peak_bytes(
-            request.entry.duration,
-            media_kind=("audio" if request.resolution == "audio" else "video"),
-            resolution=request.resolution,
+        prepared_info = self._prepare_download(
+            request,
+            cookie_file=cookie_file,
+            browser_cookies=browser_cookies,
+            proxy=proxy,
+            check_cancelled=check_cancelled,
         )
-        if estimated_peak is None:
-            estimated_peak = load_storage_policy().download_operation_max_bytes
+        estimated_peak = estimate_download_peak_bytes(prepared_info)
+        label = f"MediaFlow download {request.entry.title}"
         preflight = require_download_budget(
             output_dir,
-            expected_new_bytes=estimated_peak,
-            label=f"MediaFlow download {request.entry.title}",
+            expected_new_bytes=estimated_peak or DOWNLOAD_WORKING_RESERVE_BYTES,
+            label=label,
         )
+        preflight["estimate_source"] = "selected-formats" if estimated_peak is not None else "transfer-guard"
         staging_root = _plan_download_staging_root(output_dir)
         receipt = start_storage_receipt(
             self.paths.runtime_dir,
@@ -182,10 +228,7 @@ class YtDlpDownloadService:
             artifact_classes=("temporary", "deliverable", "evidence"),
             ownership=download_staging_ownership(output_dir, staging_root),
         )
-        maximum_file_bytes = max(
-            64 * 1024**2,
-            (estimated_peak - 64 * 1024**2) // 4,
-        )
+        storage_guard = _DownloadStorageGuard(output_dir, staging_root, estimated_peak, label)
         staging_created = False
         try:
             staging_root.mkdir(parents=True, exist_ok=False)
@@ -196,11 +239,13 @@ class YtDlpDownloadService:
                 cookie_file=cookie_file,
                 browser_cookies=browser_cookies,
                 proxy=proxy,
-                maximum_file_bytes=maximum_file_bytes,
+                prepared_info=prepared_info,
+                storage_guard=storage_guard,
                 progress=progress,
                 check_cancelled=check_cancelled,
             )
             _checkpoint(check_cancelled)
+            storage_guard.check(force=True)
             outputs = _publish_download_outputs(
                 staging_root,
                 output_dir,
@@ -234,6 +279,64 @@ class YtDlpDownloadService:
         finalize_storage_receipt(receipt, status="passed", outputs=tuple(outputs))
         return outputs
 
+    def _download_options(
+        self,
+        request: DownloadRequest,
+        *,
+        cookie_file: str | None,
+        browser_cookies: str | None,
+        proxy: str | None,
+    ) -> dict[str, Any]:
+        options = self._base_options(cookie_file, browser_cookies, proxy)
+        page_url = self.normalize_url(request.entry.page_url)
+        if page_url != self.normalize_url(request.entry.download_url):
+            options["http_headers"] = {**options["http_headers"], "Referer": page_url}
+        options.update({
+            "format": self._format(request.resolution, request.codec),
+            "noplaylist": request.entry.selector is None,
+            "playlist_items": str(request.entry.selector) if request.entry.selector is not None else None,
+            "writesubtitles": request.download_subtitles,
+            "writeautomaticsub": request.download_subtitles,
+            "subtitleslangs": request.subtitle_languages,
+        })
+        if request.resolution != "audio":
+            options["merge_output_format"] = "mp4"
+        return options
+
+    def _prepare_download(
+        self,
+        request: DownloadRequest,
+        *,
+        cookie_file: str | None,
+        browser_cookies: str | None,
+        proxy: str | None,
+        check_cancelled: CancellationCheck | None,
+    ) -> dict[str, Any]:
+        """Select the actual streams once without downloading a media payload."""
+        _checkpoint(check_cancelled)
+        prepare_ytdlp_import(self.paths)
+        import yt_dlp
+
+        options = self._download_options(
+            request, cookie_file=cookie_file, browser_cookies=browser_cookies, proxy=proxy,
+        )
+        capture = YtDlpErrorCapture()
+        try:
+            with _youtube_dl(yt_dlp, {**options, "logger": capture}, check_cancelled) as ydl:
+                info = ydl.extract_info(self.normalize_url(request.entry.download_url), download=False)
+        except yt_dlp.utils.DownloadError as error:
+            _checkpoint(check_cancelled)
+            raise DownloadExtractionError(classify_download_error(
+                "\n".join(filter(None, (capture.text, str(error)))),
+                url=request.entry.page_url, fallback_code="no_info",
+            )) from error
+        _checkpoint(check_cancelled)
+        if not info:
+            raise DownloadExtractionError(classify_download_error(
+                capture.text or None, url=request.entry.page_url, fallback_code="no_info",
+            ))
+        return info
+
     def _download_to_directory(
         self,
         request: DownloadRequest,
@@ -242,7 +345,8 @@ class YtDlpDownloadService:
         cookie_file: str | None,
         browser_cookies: str | None,
         proxy: str | None,
-        maximum_file_bytes: int,
+        prepared_info: dict[str, Any],
+        storage_guard: _DownloadStorageGuard,
         progress: DownloadProgress | None,
         check_cancelled: CancellationCheck | None,
     ) -> list[Path]:
@@ -251,6 +355,7 @@ class YtDlpDownloadService:
         def hook(event: dict[str, Any]) -> None:
             _checkpoint(check_cancelled)
             status = event.get("status")
+            storage_guard.check(event, force=status == "finished")
             if status == "downloading" and progress:
                 total = event.get("total_bytes") or event.get("total_bytes_estimate") or 0
                 downloaded = event.get("downloaded_bytes") or 0
@@ -270,35 +375,19 @@ class YtDlpDownloadService:
 
         def after_move(event: dict[str, Any]) -> None:
             _checkpoint(check_cancelled)
+            storage_guard.check(force=True)
             path = event.get("filepath") or (event.get("info_dict") or {}).get("filepath")
             if path:
                 moved_paths.append(Path(path).resolve())
 
         page_url = self.normalize_url(request.entry.page_url)
-        download_url = self.normalize_url(request.entry.download_url)
         output_template = self._output_template(output_dir, request)
-        download_format = self._format(
-            request.resolution,
-            request.codec,
+        options = self._download_options(
+            request, cookie_file=cookie_file, browser_cookies=browser_cookies, proxy=proxy,
         )
-        options = self._base_options(cookie_file, browser_cookies, proxy)
-        if page_url != download_url:
-            options["http_headers"] = {
-                **options["http_headers"],
-                "Referer": page_url,
-            }
         options.update(
             {
                 "outtmpl": str(output_template),
-                "format": download_format,
-                "max_filesize": maximum_file_bytes,
-                "noplaylist": request.entry.selector is None,
-                "playlist_items": (
-                    str(request.entry.selector) if request.entry.selector is not None else None
-                ),
-                "writesubtitles": request.download_subtitles,
-                "writeautomaticsub": request.download_subtitles,
-                "subtitleslangs": request.subtitle_languages,
                 "postprocessors": (
                     [
                         {
@@ -316,8 +405,6 @@ class YtDlpDownloadService:
                 "overwrites": False,
             }
         )
-        if request.resolution != "audio":
-            options["merge_output_format"] = "mp4"
         _checkpoint(check_cancelled)
         prepare_ytdlp_import(self.paths)
         import yt_dlp
@@ -332,7 +419,9 @@ class YtDlpDownloadService:
                 {**options, "logger": capture},
                 check_cancelled,
             ) as ydl:
-                info = ydl.extract_info(download_url, download=True)
+                # Reuse the selected metadata, avoiding a second extraction
+                # with possibly different streams from the preflight.
+                info = ydl.process_ie_result(prepared_info, download=True)
                 _checkpoint(check_cancelled)
                 if info:
                     prepared_paths = [

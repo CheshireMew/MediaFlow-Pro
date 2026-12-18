@@ -29,7 +29,7 @@ from .discovery import (
     ServicePaths,
 )
 from .events import EVENT_STREAM_OVERFLOW, EventHub, ServiceEvent
-from .execution import ServiceBusyError, ServiceExecutionPools
+from .execution import ServiceBusyError, ServiceExecutionPools, ServiceStoppingError
 from .project_paths import project_path
 from .request_dispatcher import ServiceRequestDispatcher
 from .sessions import EditorServiceOperations
@@ -93,6 +93,9 @@ class EditorServiceServer:
         self._websockets: set[web.WebSocketResponse] = set()
         self.discovery: ServiceDiscovery | None = None
         self._maintenance_task: asyncio.Task[None] | None = None
+        self._stop_when_idle = False
+        self._idle_stop_accepted = False
+        self._active_rpc_count = 0
 
     async def start(self) -> ServiceDiscovery:
         self.paths.prepare()
@@ -114,6 +117,7 @@ class EditorServiceServer:
                 self._event_hub,
                 self.request_stop,
                 self._execution,
+                request_idle_stop=self._request_idle_shutdown,
             )
             app = web.Application(
                 middlewares=[self._authenticate],
@@ -212,6 +216,35 @@ class EditorServiceServer:
     def request_stop(self) -> None:
         self._stop.set()
 
+    async def _request_idle_shutdown(self) -> dict[str, Any]:
+        self._stop_when_idle = True
+        stopping = await self._stop_if_idle()
+        return {"stopping": stopping, "deferred": not stopping}
+
+    async def _stop_if_idle(self) -> bool:
+        operations, execution = self._operations, self._execution
+        if not self._stop_when_idle or operations is None or execution is None:
+            return False
+        if self._active_rpc_count or execution.pending_count:
+            return False
+        if self._workspaces is not None and self._workspaces.list(connected_only=False):
+            return False
+        status = await execution.run("control", operations.service_status)
+        # New calls may have arrived while the status snapshot was read.
+        if self._active_rpc_count or execution.pending_count:
+            return False
+        if self._workspaces is not None and self._workspaces.list(connected_only=False):
+            return False
+        if (
+            status["active_task_count"]
+            or status["active_runtime_operation"]
+            or status["desktop_client_count"]
+        ):
+            return False
+        self._idle_stop_accepted = True
+        self.request_stop()
+        return True
+
     async def _maintain_sessions(self) -> None:
         while not self._stop.is_set():
             await asyncio.sleep(1.0)
@@ -224,6 +257,11 @@ class EditorServiceServer:
                     continue
                 except Exception:
                     logger.exception("Project session maintenance failed")
+            if self._stop_when_idle:
+                try:
+                    await self._stop_if_idle()
+                except Exception:
+                    logger.exception("Idle service shutdown failed")
 
     async def _shutdown_websockets(self, _app: web.Application) -> None:
         websockets = tuple(self._websockets)
@@ -265,6 +303,7 @@ class EditorServiceServer:
         identifier: Any = None
         method = ""
         params: dict[str, Any] = {}
+        counted = False
         try:
             payload = await request.json(loads=json.loads)
             if not isinstance(payload, dict):
@@ -279,7 +318,14 @@ class EditorServiceServer:
             params = payload.get("params", {})
             if not isinstance(params, dict):
                 raise ValueError("params must be an object")
+            if self._idle_stop_accepted and method != "system.hello":
+                raise ServiceStoppingError("Editor Service is stopping before accepting this request")
+            if method not in {"system.hello", "service.status", "service.shutdown_when_idle"}:
+                self._active_rpc_count += 1
+                counted = True
             result = await self._dispatch(method, params)
+            if method == "system.hello":
+                result["accepting_requests"] = not self._idle_stop_accepted
             response = {"jsonrpc": JSON_RPC_VERSION, "id": identifier, "result": result}
         except (ValueError, ValidationError) as error:
             response = _json_rpc_error(identifier, -32602, str(error), {"type": type(error).__name__})
@@ -296,7 +342,7 @@ class EditorServiceServer:
         except ServiceBusyError as error:
             response = _json_rpc_error(
                 identifier,
-                -32029,
+                -32030 if isinstance(error, ServiceStoppingError) else -32029,
                 str(error),
                 {"type": type(error).__name__, "retryable": True},
             )
@@ -308,6 +354,9 @@ class EditorServiceServer:
             response = self._unexpected_rpc_error(identifier, method, -32000, error)
         except Exception as error:
             response = self._unexpected_rpc_error(identifier, method, -32603, error)
+        finally:
+            if counted:
+                self._active_rpc_count -= 1
         return web.json_response(response)
 
     @staticmethod

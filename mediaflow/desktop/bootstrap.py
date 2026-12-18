@@ -42,11 +42,9 @@ def _start_service_warmup() -> tuple[subprocess.Popen[bytes] | None, Path]:
     creationflags = 0
     start_new_session = False
     if os.name == "nt":
-        # The desktop process is itself long-lived, so it can launch the resident
-        # service directly without paying the WMI ownership hand-off used by
-        # short-lived CLI clients. Windows does not tie a child process lifetime
-        # to its parent, and a separate process group keeps normal desktop
-        # shutdown signals from reaching the resident service.
+        # The desktop owns service shutdown explicitly after its UI and readers
+        # have closed. A separate process group lets that cleanup finish before
+        # the service receives the structured shutdown request.
         creationflags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -67,14 +65,19 @@ def _start_service_warmup() -> tuple[subprocess.Popen[bytes] | None, Path]:
 
 def main() -> int:
     warmup, discovery_path = _start_service_warmup()
-    from mediaflow.desktop.app import main as application_main
+    try:
+        from mediaflow.desktop.app import main as application_main
 
-    deadline = time.monotonic() + 15
-    while not _service_is_live(discovery_path) and time.monotonic() < deadline:
-        if warmup is not None and warmup.poll() not in {None, 0}:
-            break
-        time.sleep(0.025)
-    return application_main()
+        deadline = time.monotonic() + 15
+        while not _service_is_live(discovery_path) and time.monotonic() < deadline:
+            if warmup is not None and warmup.poll() not in {None, 0}:
+                break
+            time.sleep(0.025)
+        return application_main()
+    finally:
+        from mediaflow.service.client import shutdown_sync_service
+
+        shutdown_sync_service(when_idle=True)
 
 
 if __name__ == "__main__":

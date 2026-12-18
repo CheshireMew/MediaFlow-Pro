@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
@@ -21,6 +21,10 @@ ServiceWorkload = Literal[
 
 
 class ServiceBusyError(RuntimeError):
+    pass
+
+
+class ServiceStoppingError(ServiceBusyError):
     pass
 
 
@@ -54,7 +58,13 @@ class _BoundedExecutionPool:
         self._slots = asyncio.Semaphore(configuration.workers)
         self._state_lock = threading.Lock()
         self._waiters = 0
+        self._futures: set[Future[Any]] = set()
         self._closed = False
+
+    @property
+    def pending_count(self) -> int:
+        with self._state_lock:
+            return self._waiters + len(self._futures)
 
     async def run(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         with self._state_lock:
@@ -85,7 +95,15 @@ class _BoundedExecutionPool:
         except BaseException:
             self._slots.release()
             raise
-        future.add_done_callback(lambda _future: loop.call_soon_threadsafe(self._slots.release))
+        with self._state_lock:
+            self._futures.add(future)
+
+        def finished(completed: Future[Any]) -> None:
+            with self._state_lock:
+                self._futures.discard(completed)
+            loop.call_soon_threadsafe(self._slots.release)
+
+        future.add_done_callback(finished)
         pending = asyncio.wrap_future(future, loop=loop)
         try:
             return await asyncio.shield(pending)
@@ -126,3 +144,7 @@ class ServiceExecutionPools:
     def close(self) -> None:
         for pool in self._pools.values():
             pool.close()
+
+    @property
+    def pending_count(self) -> int:
+        return sum(pool.pending_count for pool in self._pools.values())

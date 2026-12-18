@@ -6,8 +6,9 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Signal, Slot
+from PySide6.QtCore import QMetaObject, QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
+from shiboken6 import isValid
 
 from mediaflow.desktop.component_contexts import ProjectLifecycleContext
 from mediaflow.desktop.session_state import (
@@ -36,13 +37,17 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         super().__init__(context)
         self._active_draft_path = ""
         self._deferred_events: list[ProjectChangeEvent] = []
-        self._application: QGuiApplication | None = None
+        self._pending_projection: ProjectChangeEvent | None = None
+        self._project_update_timer = QTimer(self)
+        self._project_update_timer.setSingleShot(True)
+        self._project_update_timer.setInterval(250)
+        self._project_update_timer.timeout.connect(self._flush_deferred_events)
+        self._focus_connection: QMetaObject.Connection | None = None
         self._unbind_handlers: list[Callable[[], None]] = []
         self.projectEventReceived.connect(self._on_project_event)
         application = QGuiApplication.instance()
         if isinstance(application, QGuiApplication):
-            self._application = application
-            application.focusObjectChanged.connect(self._on_focus_object_changed)
+            self._focus_connection = application.focusObjectChanged.connect(self._on_focus_object_changed)
 
     def replace(self, candidate: DesktopProject) -> None:
         if self._context.state.requests.closing_project is not None:
@@ -195,6 +200,10 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         return root, display_name
 
     def _bind(self, project: DesktopProject, *, reset_selection: bool = True) -> None:
+        self._project_update_timer.stop()
+        self._pending_projection = None
+        self._deferred_events.clear()
+        self._active_draft_path = ""
         self._context.state.binding.generation += 1
         generation = self._context.state.binding.generation
         if reset_selection:
@@ -202,7 +211,14 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         self._context.state.binding.current = project
         current = self._context.state.binding.require_current().get_project()
         self._context.state.binding.project_id = current.id
-        self._context.state.binding.active_sequence_id = current.main_sequence_id
+        project_key = os.path.normcase(str(project.project_dir.expanduser().resolve()))
+        saved_view = self._context.state.desktop_settings.ui.project_workspaces.get(project_key)
+        active_sequence_id = current.main_sequence_id
+        if saved_view is not None and saved_view.active_sequence_id in {
+            sequence.id for sequence in project.list_sequences()
+        }:
+            active_sequence_id = saved_view.active_sequence_id
+        self._context.state.binding.active_sequence_id = active_sequence_id
         self._context.state.binding.timeline = project.timeline(
             self._context.state.binding.active_sequence_id
         )
@@ -245,6 +261,8 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
             project_write_paths_overlap(draft, path) for draft in draft_paths for path in event.write_set
         ):
             self._deferred_events.append(event)
+            if not self._project_update_timer.isActive():
+                self._project_update_timer.start()
             self._context.set_status("外部修改与当前输入冲突，已保护未提交内容")
             return
         self._apply_project_event(event)
@@ -270,8 +288,12 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
                     "已实时同步 %1 的修改",
                     event.actor.name or event.actor.kind,
                 )
+            self._pending_projection = None
         except Exception as error:
-            self._context.updates.report_error(f"无法投影项目修改：{error}")
+            if self._pending_projection is None:
+                self._context.updates.report_error(f"无法更新项目内容，将自动重试：{error}")
+            self._pending_projection = event
+            self._project_update_timer.start()
 
     @Slot(object)
     def _on_focus_object_changed(self, focus: object) -> None:
@@ -285,22 +307,33 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         self._flush_deferred_events()
 
     def _flush_deferred_events(self) -> None:
-        if not self._deferred_events:
+        if self._context.state.requests.shutting_down or self._context.state.binding.current is None:
+            self._project_update_timer.stop()
+            self._deferred_events.clear()
+            self._pending_projection = None
             return
+        events = list(self._deferred_events)
+        if self._pending_projection is not None:
+            events.append(self._pending_projection)
         applicable: list[ProjectChangeEvent] = []
         retained: list[ProjectChangeEvent] = []
-        for event in self._deferred_events:
+        for event in events:
             current = self._context.state.binding.current
             if current is not None and any(
                 project_write_paths_overlap(draft, path)
                 for draft in current.draft_paths for path in event.write_set
             ):
                 retained.append(event)
+                if event is self._pending_projection:
+                    self._pending_projection = None
             else:
                 applicable.append(event)
         self._deferred_events = retained
         if applicable:
-            self._apply_project_event(applicable[-1])
+            latest = max(applicable, key=lambda event: (event.project_revision, event.cursor))
+            self._apply_project_event(latest)
+        if self._deferred_events or self._pending_projection is not None:
+            self._project_update_timer.start()
 
     def resolve_collaboration_conflict(self, resolution: str) -> None:
         current = self._context.state.binding.current
@@ -359,7 +392,6 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
             pending_relink_path=self._context.state.assets.pending_relink_path,
             download_plan=copy.deepcopy(self._context.state.download.plan),
             selected_download_entries=set(self._context.state.download.selected_entries),
-            pending_preview_range=self._context.state.presentation.pending_preview_range,
         )
 
     def _restore_interaction(self, values: ProjectInteractionSnapshot) -> None:
@@ -375,7 +407,6 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         self._context.state.assets.pending_relink_path = values.pending_relink_path
         self._context.state.download.plan = copy.deepcopy(values.download_plan)
         self._context.state.download.selected_entries = set(values.selected_download_entries)
-        self._context.state.presentation.pending_preview_range = values.pending_preview_range
 
     def reset_interaction(self) -> None:
         self._context.state.selection.asset_ids = []
@@ -403,7 +434,6 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         self._context.state.assets.pending_relink_path = ""
         self._context.state.download.plan = None
         self._context.state.download.selected_entries = set()
-        self._context.state.presentation.pending_preview_range = None
 
     def remember_recent(self, project_dir: Path) -> None:
         project_path = str(project_dir.expanduser().resolve())
@@ -412,7 +442,7 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         candidate.ui.recent_project_paths = [
             project_path,
             *(path for path in candidate.ui.recent_project_paths if self._recent_key(path) != project_key),
-        ][:10]
+        ]
         try:
             self._context.commit(candidate)
         except Exception as error:
@@ -468,6 +498,9 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         self._context.state.binding.workspace_subscription_token = None
         self._active_draft_path = ""
         self._deferred_events.clear()
+        self._pending_projection = None
+        if isValid(self._project_update_timer):
+            self._project_update_timer.stop()
         self._context.state.tasks.cursor = 0
         closing_project = self._context.state.binding.current
         self._context.state.binding.current = None
@@ -587,13 +620,10 @@ class ProjectLifecycle(SessionCoordinator[ProjectLifecycleContext]):
         try:
             self.close(close_in_background=False)
         finally:
-            application = self._application
-            self._application = None
-            if application is not None:
-                try:
-                    application.focusObjectChanged.disconnect(self._on_focus_object_changed)
-                except (RuntimeError, TypeError):
-                    pass
+            connection = self._focus_connection
+            self._focus_connection = None
+            if connection:
+                QObject.disconnect(connection)
 
     def _dispose(
         self,

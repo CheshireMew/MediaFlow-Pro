@@ -31,6 +31,18 @@ class TimelineViewController(ControllerFacet[TimelineViewScope]):
     previewGraphChanged = Signal()
     previewRangeRequested = Signal(int, int)
 
+    def __init__(self, session: TimelineViewScope):
+        super().__init__(session)
+        self._filmstrip_playback_active = False
+
+    @Slot(bool)
+    def setFilmstripPlaybackActive(self, active: bool) -> None:
+        if self._filmstrip_playback_active == active:
+            return
+        self._filmstrip_playback_active = active
+        if active:
+            self._session.cancel_filmstrip()
+
     @Property(QObject, constant=True)
     def tracksModel(self) -> QObject:
         return self._session.tracks_model
@@ -51,6 +63,8 @@ class TimelineViewController(ControllerFacet[TimelineViewScope]):
         pixels_per_frame: float,
         height: int,
     ) -> None:
+        if self._filmstrip_playback_active:
+            return
         if not self._session.project_binding.current or not self._session.project_binding.active_sequence_id:
             return
         self._session.request_state.filmstrip_id += 1

@@ -146,10 +146,21 @@ def test_qml_loads_real_libass_image_provider(subtitle_paths, qapp, qtbot) -> No
         english = subtitle_image("en")
         english_source = english.property("source").toString()
         first_source = preview.property("source").toString()
-        item.setProperty("subtitleRenderSpecs", [{"track_id": "zh", "texts": ["暂停时也能更新字幕"], "style": {
-            "font_family": "Microsoft YaHei", "font_color": "#00FF00"}},
-            {"track_id": "en", "texts": ["Independent English captions"], "style": {
-                "font_family": "Arial", "font_size": 16, "position_y": .9}}])
+        item.setProperty(
+            "subtitleRenderSpecs",
+            [
+                {
+                    "track_id": "zh",
+                    "texts": ["暂停时也能更新字幕"],
+                    "style": {"font_family": "Microsoft YaHei", "font_color": "#00FF00"},
+                },
+                {
+                    "track_id": "en",
+                    "texts": ["Independent English captions"],
+                    "style": {"font_family": "Arial", "font_size": 16, "position_y": 0.9},
+                },
+            ],
+        )
         qtbot.waitUntil(lambda: preview.property("source").toString() != first_source, timeout=10000)
         assert "00FF00" in preview.property("source").toString()
         assert subtitle_image("en") is english
@@ -173,7 +184,17 @@ def test_export_subtitle_controls_share_the_domain_defaults(qapp) -> None:
     exports.insert("subtitleFontOptions", [
         {"value": "Microsoft YaHei", "label": "微软雅黑", "available": True},
     ])
-    exports.insert("subtitleTrackOptions", [{"label": "中文", "value": "zh", "available": True, "style": SubtitleStyle().model_dump(mode="json")}])
+    exports.insert(
+        "subtitleTrackOptions",
+        [
+            {
+                "label": "中文",
+                "value": "zh",
+                "available": True,
+                "style": SubtitleStyle().model_dump(mode="json"),
+            }
+        ],
+    )
     bridge = QQmlPropertyMap()
     bridge.insert("settingsController", settings)
     bridge.insert("exportController", exports)
@@ -190,7 +211,9 @@ def test_export_subtitle_controls_share_the_domain_defaults(qapp) -> None:
         restored = engine.newObject()
         partial = engine.newObject()
         partial.setProperty("font_color", "#00FF00")
-        restored.setProperty("subtitle_burn_in", engine.evaluate('[({track_id: "zh", style: {font_color: "#00FF00"}})]'))
+        restored.setProperty(
+            "subtitle_burn_in", engine.evaluate('[({track_id: "zh", style: {font_color: "#00FF00"}})]')
+        )
         view.property("restore").callWithInstance(view, [restored])
         assert current_style.callWithInstance(view, []).toVariant() == SubtitleStyle(
             font_color="#00FF00").model_dump(mode="json")
@@ -265,7 +288,17 @@ def test_export_controls_keep_backend_quality_and_hardware_defaults(qapp, qtbot)
     settings.insert("settingsData", {"subtitleStylePresets": []})
     exports = QQmlPropertyMap()
     exports.insert("subtitleFontOptions", [])
-    exports.insert("subtitleTrackOptions", [{"label": "中文", "value": "zh", "available": True, "style": SubtitleStyle().model_dump(mode="json")}])
+    exports.insert(
+        "subtitleTrackOptions",
+        [
+            {
+                "label": "中文",
+                "value": "zh",
+                "available": True,
+                "style": SubtitleStyle().model_dump(mode="json"),
+            }
+        ],
+    )
     exports.insert("encoderPolicyOptions", [])
     media = QQmlPropertyMap()
     media.insert("selectedWatermarkAssetId", "")

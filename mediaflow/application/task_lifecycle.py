@@ -97,7 +97,7 @@ class TaskLifecycle:
             self._schedule_after_commit(resumed)
             return resumed
 
-    def retry(self, task_id: str) -> Task:
+    def retry(self, task_id: str, *, idempotency_key: str | None = None) -> Task:
         self._require_writable()
         task = self.repository.get(task_id)
         self._require_executable_task(task)
@@ -108,6 +108,7 @@ class TaskLifecycle:
             sequence_id=task.sequence_id,
             command=task.command,
             input_asset_ids=list(task.input_asset_ids),
+            idempotency_key=idempotency_key,
         )
 
     def pause(self, task_id: str) -> None:

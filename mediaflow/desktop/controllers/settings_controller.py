@@ -38,6 +38,9 @@ class SettingsController(ControllerFacet[SettingsFormControllerScope]):
     def settingsDraft(self) -> QObject:
         return self._settings_draft
 
+    def flush_draft(self) -> None:
+        self._settings_draft.flush()
+
     @Property(list, constant=True)
     def builtInSubtitleStylePresets(self) -> list[dict]:
         return built_in_subtitle_style_presets()

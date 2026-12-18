@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 # SVG icons can be decoded after the temporary QML DLL search scope closes.
 # Preload QtSvg through PySide's Python loader so Windows resolves its Qt DLL.
 from PySide6 import QtSvg  # noqa: F401
-from PySide6.QtCore import QCoreApplication, QSettings, QTimer, QTranslator, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QTimer, QTranslator, QUrl
 from PySide6.QtGui import QColorSpace, QFontDatabase, QGuiApplication, QIcon, QSurfaceFormat
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWebEngineQuick import QtWebEngineQuick
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from mediaflow.atomic_file import atomic_write_text
 from mediaflow.desktop.controllers import EditorControllers
+from mediaflow.desktop.qt_logging import install_qt_logging, shutdown_qt_logging
 from mediaflow.desktop.runtime_directory_management import (
     apply_pending_runtime_directory_change,
     choose_first_launch_runtime_directory,
@@ -313,6 +314,8 @@ def main() -> int:
         return 2
     runtime_ready_at_ns = time.time_ns()
     configure_application_logging(runtime_directory())
+    install_qt_logging()
+    engine: QQmlApplicationEngine | None = None
     try:
         show_startup_settings_recovery(startup_settings)
         # Runtime discovery is deliberately after the desktop fallback above. This
@@ -343,7 +346,16 @@ def main() -> int:
             controllers.workspace_project.openProject(QUrl.fromLocalFile(sys.argv[1]).toString())
         return app.exec()
     finally:
-        shutdown_application_logging()
+        try:
+            if engine is not None:
+                # Destroy QML while Qt and Python callbacks are still usable.
+                # Deferring this to interpreter teardown can leave the desktop
+                # process (and its launching console) waiting indefinitely.
+                engine.deleteLater()
+                QCoreApplication.sendPostedEvents(engine, QEvent.Type.DeferredDelete)
+        finally:
+            shutdown_qt_logging()
+            shutdown_application_logging()
 
 
 if __name__ == "__main__":

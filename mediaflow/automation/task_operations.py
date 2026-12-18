@@ -54,3 +54,9 @@ def resume_task(context: OperationContext) -> dict:
             allow_existing=context.retrying,
         )
     )
+
+
+def retry_task(context: OperationContext) -> dict:
+    return context.task_receipt(context.project.retry_task(
+        str(context.required("task_id")), idempotency_key=context.task_idempotency(),
+    ))

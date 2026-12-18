@@ -139,6 +139,15 @@ class DownloadTaskRuntime(Protocol):
 
 class ExportExecutionResult(Protocol):
     @property
+    def processing_backend(self) -> str: ...
+
+    @property
+    def processing_fallback_reason(self) -> str | None: ...
+
+    @property
+    def subtitle_renderer(self) -> str | None: ...
+
+    @property
     def output_path(self) -> Path: ...
 
     @property
@@ -182,6 +191,9 @@ class SequenceBuildUnitResult:
     hardware_fallback_reason: str | None
     hardware_failure_details: str | None
     archived_failed_outputs: tuple[Path, ...]
+    processing_backend: str = "cpu"
+    processing_fallback_reason: str | None = None
+    subtitle_renderer: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +215,8 @@ class SequenceBuildResult:
 
 class ExportTaskRuntime(Protocol):
     def snapshot(self) -> AbstractContextManager[tuple[ExportTaskDocuments, ExportTaskRuntime]]: ...
+
+    def finalize_export_recovery(self, output_path: str | Path) -> None: ...
 
     def export_fcpxml(
         self, state: TimelineState, output_path: str | Path, *, overwrite: bool,

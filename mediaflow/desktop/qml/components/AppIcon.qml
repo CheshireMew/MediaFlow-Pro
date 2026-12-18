@@ -31,6 +31,8 @@ Item {
         visible: !lucideIcon.available
 
         onPaint: {
+        if (lucideIcon.available)
+            return;
         const context = getContext("2d");
         const canvasSize = Math.min(width, height);
         const scale = canvasSize / 24;
@@ -338,6 +340,11 @@ Item {
             strokeLine([[7.5, 10.5], [13.5, 10.5]], false);
             if (name !== "zoom-out")
                 strokeLine([[10.5, 7.5], [10.5, 13.5]], false);
+        } else if (name === "fullscreen-exit") {
+            strokeLine([[4, 9], [9, 9], [9, 4]], false);
+            strokeLine([[15, 4], [15, 9], [20, 9]], false);
+            strokeLine([[9, 20], [9, 15], [4, 15]], false);
+            strokeLine([[20, 15], [15, 15], [15, 20]], false);
         } else if (name === "fullscreen") {
             strokeLine([[9, 4], [4, 4], [4, 9]], false);
             strokeLine([[15, 4], [20, 4], [20, 9]], false);

@@ -99,12 +99,15 @@ class TaskOperations(SessionCoordinator[TaskOperationsContext]):
         *,
         sequence_id: str | None = None,
     ) -> Task | None:
+        binding = self._context.state.binding
+        generation = binding.generation
         try:
-            return self.create(
+            task = self.create(
                 command,
                 input_asset_ids,
                 sequence_id=sequence_id,
             )
+            return task if binding.generation == generation else None
         except Exception as error:
             self._context.updates.report_error(str(error))
             return None
@@ -120,6 +123,8 @@ class TaskOperations(SessionCoordinator[TaskOperationsContext]):
         current = self._context.state.binding.current
         if current is None:
             raise RuntimeError("当前没有打开的项目")
+        generation = self._context.state.binding.generation
+        target_sequence = sequence_id or self._context.state.binding.active_sequence_id
         scope = self._active_request_scope(command)
         with self._start_lock:
             task = self._active_task_for_scope(scope)
@@ -127,8 +132,13 @@ class TaskOperations(SessionCoordinator[TaskOperationsContext]):
                 task = current.start_task(
                     command,
                     input_asset_ids,
-                    sequence_id=(sequence_id or self._context.state.binding.active_sequence_id),
+                    sequence_id=target_sequence,
                 )
+        if (
+            generation != self._context.state.binding.generation
+            or current is not self._context.state.binding.current
+        ):
+            return task
         observed = self._context.state.tasks.items.get(task.id)
         # The synchronous service facade keeps pumping the Qt event loop while
         # start_task waits for its response. A fast task can therefore publish

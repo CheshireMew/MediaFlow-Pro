@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 from mediaflow.composition import EditorApplication
@@ -95,12 +96,19 @@ class DesktopPresentationApplication:
     def desktop_settings(self) -> DesktopSettings:
         return self._desktop_settings
 
+    @property
+    def desktop_settings_path(self) -> Path:
+        return self._desktop_settings_repository.path
+
+    def reload_desktop_settings(self) -> DesktopSettings:
+        self._desktop_settings = self._desktop_settings_repository.reload_changes(self._desktop_settings)
+        return self._desktop_settings
+
     def replace_service_settings(self, settings: ServiceSettings) -> None:
         self._application.replace_service_settings(settings)
 
     def replace_desktop_settings(self, settings: DesktopSettings) -> None:
-        self._desktop_settings_repository.save(settings)
-        self._desktop_settings = settings.model_copy(deep=True)
+        self._desktop_settings = self._desktop_settings_repository.save_changes(settings)
 
     @staticmethod
     def close_client_transport() -> None:

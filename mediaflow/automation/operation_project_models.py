@@ -81,6 +81,14 @@ class ProjectVersionCreateArguments(DomainModel):
     name: str = Field(min_length=1)
 
 
+class ProjectRenameArguments(DomainModel):
+    name: str = Field(min_length=1)
+
+
+class ProjectRenameResult(DomainModel):
+    project: Project
+
+
 class ProjectVersionRestoreArguments(DomainModel):
     version_id: str = Field(min_length=1)
 

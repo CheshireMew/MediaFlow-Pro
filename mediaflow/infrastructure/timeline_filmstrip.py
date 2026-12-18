@@ -24,6 +24,7 @@ FILMSTRIP_RENDERER_VERSION = "1"
 FILMSTRIP_TILE_WIDTH = 78
 FILMSTRIP_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
 FILMSTRIP_DISK_LIMIT_BYTES = 512 * 1024 * 1024
+FILMSTRIP_BATCH_MAX_SECONDS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +280,31 @@ class TimelineFilmstripService:
         check_cancelled: Callable[[], None] | None = None,
     ) -> dict[int, Path]:
         unique_frames = list(dict.fromkeys(source_frames))
+        # A zoomed-out long clip has sparse samples. One select filter over
+        # those samples would decode hours of intervening video and starve
+        # playback. Batch only nearby frames; seek directly between groups.
+        maximum_span = max(1, FILMSTRIP_BATCH_MAX_SECONDS * fps_numerator // fps_denominator)
+        groups: list[list[int]] = []
+        for frame in sorted(unique_frames):
+            if not groups or frame - groups[-1][0] > maximum_span:
+                groups.append([])
+            groups[-1].append(frame)
+        if len(groups) > 1:
+            rendered: dict[int, Path] = {}
+            for group in groups:
+                if check_cancelled is not None:
+                    check_cancelled()
+                rendered.update(self._render_tiles(
+                    source,
+                    source_identity=source_identity,
+                    source_frames=group,
+                    fps_numerator=fps_numerator,
+                    fps_denominator=fps_denominator,
+                    width=width,
+                    height=height,
+                    check_cancelled=check_cancelled,
+                ))
+            return {frame: rendered[frame] for frame in unique_frames}
         if len(unique_frames) <= 1:
             return {
                 frame: self._render_tile(
@@ -345,13 +371,19 @@ class TimelineFilmstripService:
                         "-y",
                         "-loglevel",
                         "error",
+                        "-filter_threads",
+                        "1",
                         "-ss",
                         f"{first_frame * fps_denominator / fps_numerator:.9f}",
+                        "-threads",
+                        "1",
                         "-i",
                         str(source),
                         "-map",
                         "0:v:0",
                         "-an",
+                        "-threads",
+                        "1",
                         "-vf",
                         (
                             f"fps={fps_numerator}/{fps_denominator},"
@@ -461,8 +493,12 @@ class TimelineFilmstripService:
                     "-y",
                     "-loglevel",
                     "error",
+                    "-filter_threads",
+                    "1",
                     "-ss",
                     f"{seconds:.9f}",
+                    "-threads",
+                    "1",
                     "-i",
                     str(source),
                     "-map",
@@ -470,6 +506,8 @@ class TimelineFilmstripService:
                     "-frames:v",
                     "1",
                     "-an",
+                    "-threads",
+                    "1",
                     "-vf",
                     (
                         f"scale={width}:{height}:force_original_aspect_ratio=increase,"

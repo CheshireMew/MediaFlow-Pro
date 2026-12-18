@@ -8,6 +8,13 @@ ColumnLayout {
     property var format
     property var restoredEncoderPolicy: null
     property bool advancedOpen: false
+    property bool preferencesReady: false
+    Component.onCompleted: {
+        advancedOpen = mediaflow.workspaceSettingsController.panelViewPreferences().export_advanced_open;
+        preferencesReady = true;
+    }
+    onAdvancedOpenChanged: if (preferencesReady)
+        mediaflow.workspaceSettingsController.rememberPanelPreference("export_advanced_open", advancedOpen)
     readonly property bool modalOpen: subtitles.modalOpen
     readonly property bool selectedEncoderAvailable: !root.format
         || root.format.value === "audio"

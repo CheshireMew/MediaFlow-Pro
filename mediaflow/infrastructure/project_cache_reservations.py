@@ -178,6 +178,7 @@ def _project_cache_reservation_state(
     observed_map = cast(dict[str, int], observed_by_project)
     reservation_map = cast(dict[str, dict[str, Any]], reservations)
     registered = tuple(cast(list[str], groups))
+    registered_paths = {Path(group) for group in registered}
     owned_groups = set(registered_cache_groups())
     for group in registered:
         # Runtime selection can change after these roots were registered. Their
@@ -186,7 +187,7 @@ def _project_cache_reservation_state(
             managed_root_ownership(group)
 
     def valid_project(key: str) -> bool:
-        return any(Path(key).parent == Path(group) for group in registered)
+        return Path(key).parent in registered_paths
 
     if (
         any(

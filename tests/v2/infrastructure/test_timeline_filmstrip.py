@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import subprocess
 from concurrent.futures import CancelledError
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtGui import QImage
 
 from mediaflow.domain.enums import AssetKind, ClipMediaKind, TrackKind
 from mediaflow.domain.project import MediaMetadata
@@ -151,6 +153,58 @@ def test_filmstrip_memory_lru_evicts_old_identity_without_deleting_disk_cache(
     assert cache.get("first") is None
     assert cache.get("second") == second
     assert first.is_file() and second.is_file()
+
+
+def test_filmstrip_seeks_between_distant_samples_and_limits_decoder_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = RuntimeContext.discover().paths
+    source = tmp_path / "colors.mp4"
+    subprocess.run(
+        [
+            str(paths.ffmpeg), "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=160x90:r=25:d=4",
+            "-f", "lavfi", "-i", "color=c=green:s=160x90:r=25:d=4",
+            "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=25:d=4",
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", str(source),
+        ],
+        check=True, capture_output=True, timeout=20,
+    )
+    commands: list[list[str]] = []
+    with ProjectRepository.create(tmp_path / "project", "Sparse filmstrip") as repository:
+        service = TimelineFilmstripService(repository, paths)
+        run = service.ffmpeg.run
+
+        def record_run(arguments, **kwargs):
+            commands.append(list(arguments))
+            return run(arguments, **kwargs)
+
+        monkeypatch.setattr(service.ffmpeg, "run", record_run)
+        frames = [275, 0, 250, 25]
+        tiles = service._render_tiles(
+            source, source_identity=str(source), source_frames=frames,
+            fps_numerator=25, fps_denominator=1, width=160, height=90,
+        )
+
+    assert list(tiles) == frames
+    # Nearby frames share a decode; the nine-second gap is crossed by seeking.
+    assert len(commands) == 2
+    assert [float(command[command.index("-ss") + 1]) for command in commands] == [0.0, 10.0]
+    for command in commands:
+        assert command.index("-ss") < command.index("-i")
+        assert command[command.index("-frames:v") + 1] == "2"
+        assert command[command.index("-filter_threads") + 1] == "1"
+        assert all(command[index + 1] == "1" for index, value in enumerate(command) if value == "-threads")
+    for frame, tile in tiles.items():
+        image = QImage(str(tile))
+        assert not image.isNull()
+        color = image.pixelColor(80, 45)
+        if frame < 100:
+            assert color.red() > 200 and color.blue() < 30
+        else:
+            assert color.blue() > 200 and color.red() < 30
 
 
 def test_filmstrip_batch_falls_back_only_for_frames_ffmpeg_did_not_create(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
@@ -528,6 +529,93 @@ def test_ytdlp_download_observes_cancellation_while_streaming(tmp_path: Path) ->
         record for record in records if record["owned_root"].startswith(str(output_dir.parent / ".mf-dl-"))
     )
     assert receipt["terminal_state"] == "interrupted"
+
+
+@pytest.mark.parametrize("known_length", [True, False])
+def test_long_best_quality_download_uses_resolved_size_and_transfers_real_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_length: bool,
+) -> None:
+    from dataclasses import replace
+
+    from mediaflow.infrastructure.storage_receipts import storage_receipt_inventory
+
+    payload = b"selected-stream" * 4096
+    extractions: list[bool] = []
+    original_extract = yt_dlp.YoutubeDL.extract_info
+
+    def extract(ydl, url, download=True, *args, **kwargs):
+        extractions.append(download)
+        return original_extract(ydl, url, download, *args, **kwargs)
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            if known_length:
+                self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, _format: str, *_args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    paths = replace(RuntimeContext.discover().paths, runtime_dir=tmp_path / "runtime")
+    url = f"http://127.0.0.1:{server.server_address[1]}/stream.mp4"
+    request = DownloadRequest(
+        entry=DownloadEntry(index=1, media_id="stream", title="Long recording", page_url=url,
+                            download_url=url, duration=5218),
+        resolution="best", output_directory=str(tmp_path / "downloads"),
+    )
+    try:
+        outputs = YtDlpDownloadService(paths).download(request)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert len(outputs) == 1 and outputs[0].read_bytes() == payload
+    assert extractions == [False]
+    inventory = storage_receipt_inventory(paths.runtime_dir)
+    assert inventory["records"][0]["terminal_state"] == "succeeded"
+    receipt = json.loads(next(Path(inventory["root"]).rglob("*.json")).read_text(encoding="utf-8"))
+    assert receipt["preflight"]["expected_new_bytes"] < 100 * 1024**2
+
+
+def test_unknown_download_growth_guard_enforces_the_operation_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mediaflow.infrastructure.storage_estimates import DOWNLOAD_WORKING_RESERVE_BYTES
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    guard = ytdlp_service._DownloadStorageGuard(tmp_path, staging, None, "growing transfer")
+    monkeypatch.setenv("MEDIAFLOW_DOWNLOAD_OPERATION_MAX_BYTES", str(DOWNLOAD_WORKING_RESERVE_BYTES + 4096))
+    (staging / "stream.part").write_bytes(b"x" * 8192)
+    with pytest.raises(RuntimeError, match="operation peak exceeds"):
+        guard.check({"downloaded_bytes": 8192}, force=True)
+
+
+def test_oversized_selected_metadata_blocks_before_staging_or_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = YtDlpDownloadService(RuntimeContext.discover().paths)
+    monkeypatch.setattr(service, "_prepare_download", lambda *_args, **_kwargs: {"filesize": 40 * 1024**3})
+    request = DownloadRequest(
+        entry=DownloadEntry(index=1, media_id="large", title="Large", page_url="https://example.com/watch",
+                            download_url="https://example.com/video.mp4"),
+        output_directory=str(tmp_path / "downloads"),
+    )
+    with pytest.raises(RuntimeError, match="operation peak exceeds"):
+        service.download(request)
+    assert not (tmp_path / "downloads").exists()
+    assert not list(tmp_path.glob(".mf-dl-*"))
 
 
 def test_cookie_store_converts_browser_json_and_resolves_site_cookie(tmp_path) -> None:

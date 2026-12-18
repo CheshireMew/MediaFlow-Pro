@@ -95,13 +95,19 @@ Item {
         acceptedButtons: Qt.LeftButton
         onPressed: function (mouse) {
             const hit = clipLayer.clipAt(mouse.x, mouse.y);
-            if (hit) {
-                mediaflow.timelineViewController.selectClip(String(hit.clipId), false);
-                view.seekToFrame(mouse.x / view.pixelsPerFrame);
-                return;
-            }
-            view.clearTimelineSelection();
+            if (!hit)
+                view.clearTimelineSelection();
             view.seekToFrame(mouse.x / view.pixelsPerFrame);
+        }
+        onClicked: function (mouse) {
+            const hit = clipLayer.clipAt(mouse.x, mouse.y);
+            if (!hit)
+                return;
+            const clipId = String(hit.clipId);
+            const toggle = view.multiSelectMode
+                || (mouse.modifiers & Qt.ControlModifier) !== 0
+                || mediaflow.timelineViewController.isClipSelected(clipId);
+            mediaflow.timelineViewController.selectClip(clipId, toggle);
         }
     }
     Repeater {

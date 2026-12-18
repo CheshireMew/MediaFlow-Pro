@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".."
+import "../TimeDisplay.js" as TimeDisplay
 
 Rectangle {
     id: root
@@ -18,6 +19,7 @@ Rectangle {
     property string sourceAssetId: ""
     property bool restoringMonitor: false
     property int restoreFrame: 0
+    property int navigationRevision: 0
     property int subtitleRevision: 0
     readonly property bool compactSourceActions: width < 620
     readonly property var sourceMonitor: mediaflow.mediaController.sourceMonitorData
@@ -34,25 +36,46 @@ Rectangle {
     function restoreMonitor() {
         restoringMonitor = true;
         restoreFrame = previewMode === "source" ? sourceFrame : programFrame;
-        Qt.callLater(function () {
+        monitorRestoreTimer.restart();
+    }
+
+    Timer {
+        id: monitorRestoreTimer
+        interval: 0
+        onTriggered: {
             previewViewport.seek(root.restoreFrame);
             root.finishMonitorRestore();
-        });
+        }
     }
 
     function finishMonitorRestore() {
         if (restoringMonitor && previewViewport.duration > 0
-                && previewViewport.position === Math.min(restoreFrame, previewViewport.duration - 1))
+                && previewViewport.position === Math.min(restoreFrame, previewViewport.duration - 1)) {
+            if (previewMode === "program")
+                programFrame = previewViewport.position;
+            else
+                sourceFrame = previewViewport.position;
             restoringMonitor = false;
+        }
     }
 
     function seekProgram(frame) {
+        navigationRevision += 1;
         programFrame = Math.max(0, Math.round(frame));
-        previewMode = "program";
-        restoreMonitor();
+        if (previewMode !== "program") {
+            previewMode = "program";
+            restoreMonitor();
+        } else {
+            monitorRestoreTimer.stop();
+            restoringMonitor = true;
+            restoreFrame = programFrame;
+            previewViewport.seek(programFrame);
+            finishMonitorRestore();
+        }
     }
 
     function openSource(frame) {
+        navigationRevision += 1;
         sourceFrame = Math.max(0, Math.round(frame));
         previewMode = "source";
         restoreMonitor();
@@ -60,10 +83,14 @@ Rectangle {
 
     function playProgramRange(startFrame, endFrame) {
         seekProgram(startFrame);
-        Qt.callLater(function () { previewViewport.playRequestedRange(startFrame, endFrame); });
+        monitorRestoreTimer.stop();
+        previewViewport.playRequestedRange(startFrame, endFrame);
     }
 
-    onPreviewModeChanged: restoreMonitor()
+    onPreviewModeChanged: {
+        previewViewport.resetPlayback();
+        restoreMonitor();
+    }
 
     Connections {
         target: mediaflow.subtitleViewController
@@ -86,6 +113,7 @@ Rectangle {
         function onProjectStateChanged() {
             const sequenceId = String(mediaflow.workspaceViewController.activeSequenceId || "");
             if (root.programSequenceId !== sequenceId) {
+                previewViewport.resetPlayback();
                 root.programSequenceId = sequenceId;
                 root.programFrame = 0;
                 if (root.previewMode === "program")
@@ -99,6 +127,8 @@ Rectangle {
         function onSourceMonitorChanged() {
             const assetId = String(root.sourceMonitor.assetId || "");
             if (root.sourceAssetId !== assetId) {
+                if (root.previewMode === "source")
+                    previewViewport.resetPlayback();
                 root.sourceAssetId = assetId;
                 root.sourceFrame = 0;
                 if (root.previewMode === "source")
@@ -116,12 +146,15 @@ Rectangle {
         }
         function onRemotePlayRequested(frame) {
             root.seekProgram(frame);
-            Qt.callLater(function () { previewViewport.playPreviewFrom(frame); });
+            monitorRestoreTimer.stop();
+            previewViewport.playPreviewFrom(frame);
         }
         function onRemotePauseRequested() {
             previewViewport.pause();
         }
         function onRemoteStopRequested() {
+            monitorRestoreTimer.stop();
+            root.restoringMonitor = false;
             previewViewport.stopPreview();
         }
     }
@@ -179,7 +212,8 @@ Rectangle {
                 AppButton {
                     objectName: "sourceMarkInButton"
                     visible: root.previewMode === "source" && !root.compactSourceActions
-                    text: qsTr("入点 %1").arg(root.sourceMonitor.inFrame || 0)
+                    text: qsTr("入点 %1").arg(TimeDisplay.format(root.sourceMonitor.inFrame || 0,
+                        previewViewport.fpsNumerator, previewViewport.fpsDenominator))
                     compact: true
                     quiet: true
                     onClicked: mediaflow.mediaController.setSourceInFrame(previewViewport.position)
@@ -187,7 +221,8 @@ Rectangle {
                 AppButton {
                     objectName: "sourceMarkOutButton"
                     visible: root.previewMode === "source" && !root.compactSourceActions
-                    text: qsTr("出点 %1").arg(root.sourceMonitor.outFrame || 0)
+                    text: qsTr("出点 %1").arg(TimeDisplay.format(root.sourceMonitor.outFrame || 0,
+                        previewViewport.fpsNumerator, previewViewport.fpsDenominator))
                     compact: true
                     quiet: true
                     onClicked: mediaflow.mediaController.setSourceOutFrame(previewViewport.position)
@@ -227,12 +262,14 @@ Rectangle {
                         id: sourceActionsMenu
                         y: sourceActionsMenuButton.height + 4
                         AppMenuItem {
-                            text: qsTr("设置入点：%1").arg(root.sourceMonitor.inFrame || 0)
+                            text: qsTr("设置入点：%1").arg(TimeDisplay.format(root.sourceMonitor.inFrame || 0,
+                                previewViewport.fpsNumerator, previewViewport.fpsDenominator))
                             onTriggered: mediaflow.mediaController.setSourceInFrame(
                                 previewViewport.position)
                         }
                         AppMenuItem {
-                            text: qsTr("设置出点：%1").arg(root.sourceMonitor.outFrame || 0)
+                            text: qsTr("设置出点：%1").arg(TimeDisplay.format(root.sourceMonitor.outFrame || 0,
+                                previewViewport.fpsNumerator, previewViewport.fpsDenominator))
                             onTriggered: mediaflow.mediaController.setSourceOutFrame(
                                 previewViewport.position)
                         }
@@ -272,6 +309,15 @@ Rectangle {
                     ? "ready" : mediaflow.workspaceViewController.previewStatus
                 preparationError: root.previewMode === "source"
                     ? "" : mediaflow.workspaceViewController.previewError
+                fpsNumerator: mediaflow.workspaceViewController.profileFpsNumerator
+                fpsDenominator: mediaflow.workspaceViewController.profileFpsDenominator
+                expectedDuration: root.previewMode === "source"
+                    ? Number(root.sourceMonitor.durationFrames || 0)
+                    : mediaflow.workspaceViewController.timelineDurationFrames
+                preferredPlaybackRate: mediaflow.workspaceViewController.previewPlaybackRate
+                onPlaybackRateEdited: function (rate) {
+                    mediaflow.workspaceSettingsController.setPreviewPlaybackRate(rate);
+                }
                 onRetryRequested: mediaflow.workspaceSequenceController.retryPreview()
                 onTasksRequested: mediaflow.taskController.openTaskCenter()
                 onPositionChanged: {

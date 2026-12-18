@@ -22,7 +22,7 @@ def test_native_preview_uses_one_audio_clock_consumer_for_audio_and_video() -> N
     assert "m_videoProfile" not in runtime_header
     assert 'factoryConsumer(m_previewProfile, "sdl2_audio"' in runtime_source
     assert 'factoryConsumer(m_previewProfile, "rtaudio"' in runtime_source
-    assert 'propertiesSetInt(previewProperties, "real_time", -1)' in runtime_source
+    assert 'propertiesSetInt(previewProperties, "real_time", 1)' in runtime_source
     assert 'propertiesSetInt(previewProperties, "real_time", 0)' not in runtime_source
     assert "static constexpr int PlaybackPrefillFrames = 4" in runtime_header
     assert 'qMin(PlaybackPrefillFrames, bufferFrames)' in runtime_source

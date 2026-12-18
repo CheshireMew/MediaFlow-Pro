@@ -147,6 +147,7 @@ class TimelineStructureScope(ControllerScope):
 
 @dataclass(frozen=True, slots=True)
 class TimelineViewScope(ControllerScope):
+    cancel_filmstrip: Callable[[], None]
     project_binding: ProjectBinding
     presentation_state: PresentationState
     request_state: AsyncRequestState

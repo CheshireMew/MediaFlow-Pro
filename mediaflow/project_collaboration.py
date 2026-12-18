@@ -546,12 +546,13 @@ class ProjectCollaboration:
         command: ProjectEditCommand,
     ) -> None:
         for action in (*command.undo_actions, *command.redo_actions):
-            prefix = "timeline.restore:"
-            if action.kind.startswith(prefix):
-                sequence_id = action.kind.removeprefix(prefix).strip()
-                if not sequence_id:
-                    raise RuntimeError("Persisted timeline action has no sequence id")
-                self._timeline_provider(sequence_id)
+            for prefix in ("timeline.restore:", "subtitle.timeline.restore:"):
+                if action.kind.startswith(prefix):
+                    sequence_id = action.kind.removeprefix(prefix).strip()
+                    if not sequence_id:
+                        raise RuntimeError("Persisted timeline action has no sequence id")
+                    self._timeline_provider(sequence_id)
+                    break
 
     def _raise_if_history_conflicts(
         self,

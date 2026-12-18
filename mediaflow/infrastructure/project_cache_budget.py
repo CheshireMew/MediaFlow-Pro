@@ -182,7 +182,6 @@ def _acquire_project_cache_budget(
             before.valid
             and before.registered_groups == groups
             and not inactive_ids(before)
-            and not before.shared_projects
             and pending_before_replacement(before) + allocated_peak <= deferred_limit
         ):
             project_inventory = storage_inventory.directory_inventory(
@@ -196,8 +195,6 @@ def _acquire_project_cache_budget(
                     and latest.registered_groups == groups
                     and tuple(str(path) for path in registered_cache_groups()) == groups
                     and not inactive_ids(latest)
-                    and not latest.shared_projects
-                    and not project_inventory["has_hard_links"]
                     and pending_before_replacement(latest) + allocated_peak <= deferred_limit
                 ):
                     _record_project_observation(
@@ -208,6 +205,12 @@ def _acquire_project_cache_budget(
                             latest,
                             project_inventory,
                             {
+                                # Per-project observations may count a shared
+                                # file more than once. Their sum is still an
+                                # allocation upper bound, so hard links in an
+                                # unrelated cache need not trigger a global
+                                # scan before every small preview write. Near
+                                # the quota, reconcile the exact shared total.
                                 "allocated_bytes": sum(latest.observed_by_project.values()),
                                 "cleanup_candidates": [],
                             },

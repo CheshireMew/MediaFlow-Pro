@@ -29,10 +29,10 @@ class ProjectSchemaMigrator:
         self.workspace = workspace
         self.chromium = chromium
 
-    def validate(self) -> None:
+    def validate(self) -> bool:
         version = self._read_version()
         if version == PROJECT_SCHEMA_VERSION:
-            return
+            return False
         if (
             self.workspace.read_only
             and version is not None
@@ -47,6 +47,7 @@ class ProjectSchemaMigrator:
             self._raise_unsupported(version)
         with self.workspace.transaction():
             self._migrate(version)
+        return True
 
     def _migrate(self, version: int | None) -> None:
         while version != PROJECT_SCHEMA_VERSION:

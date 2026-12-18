@@ -86,6 +86,7 @@ class TimelineProjector(Projector[TimelineProjectorContext]):
                     ),
                 }
                 for sequence in sequences
+                if sequence.cut_comparison is None
             ]
         )
 

@@ -19,7 +19,7 @@ from mediaflow.infrastructure.download_errors import (
 )
 from mediaflow.infrastructure.runtime_paths import RuntimePaths
 from mediaflow.infrastructure.ytdlp_installer import install_ytdlp
-from mediaflow.infrastructure.ytdlp_service import YtDlpDownloadService
+from mediaflow.infrastructure.ytdlp_service import YtDlpDownloadService, _DownloadStorageGuard
 
 
 @pytest.mark.parametrize(
@@ -66,7 +66,7 @@ def test_capture_preserves_warnings_in_diagnostics_and_log(caplog):
     assert "No supported JavaScript runtime" in caplog.text
 
 
-@pytest.mark.parametrize("operation", ["analyze", "download"])
+@pytest.mark.parametrize("operation", ["analyze", "download", "download_payload"])
 def test_warning_never_hides_the_final_download_error(tmp_path, monkeypatch, operation):
     class FailingYoutubeDL:
         def __init__(self, options):
@@ -82,6 +82,8 @@ def test_warning_never_hides_the_final_download_error(tmp_path, monkeypatch, ope
             self.options["logger"].warning("No supported JavaScript runtime could be found")
             raise yt_dlp.utils.DownloadError("This video is private. Sign in to access it")
 
+        process_ie_result = extract_info
+
     monkeypatch.setattr(yt_dlp, "YoutubeDL", FailingYoutubeDL)
     paths = RuntimePaths(runtime_dir=tmp_path, ffmpeg=tmp_path / "ffmpeg", ffprobe=tmp_path / "ffprobe")
     service = YtDlpDownloadService(paths)
@@ -89,6 +91,13 @@ def test_warning_never_hides_the_final_download_error(tmp_path, monkeypatch, ope
     with pytest.raises(DownloadExtractionError) as caught:
         if operation == "analyze":
             service.analyze(url)
+        elif operation == "download":
+            service.download(
+                DownloadRequest(
+                    entry=DownloadEntry(index=1, title="test", page_url=url, download_url=url),
+                    output_directory=str(tmp_path),
+                ),
+            )
         else:
             service._download_to_directory(
                 DownloadRequest(
@@ -99,7 +108,8 @@ def test_warning_never_hides_the_final_download_error(tmp_path, monkeypatch, ope
                 cookie_file=None,
                 browser_cookies=None,
                 proxy=None,
-                maximum_file_bytes=1024,
+                prepared_info={"id": "test", "title": "test"},
+                storage_guard=_DownloadStorageGuard(tmp_path, tmp_path, None, "test download"),
                 progress=None,
                 check_cancelled=None,
             )

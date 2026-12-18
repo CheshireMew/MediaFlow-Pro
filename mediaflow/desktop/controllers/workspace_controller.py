@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
+from mediaflow.desktop.presentation_edit_comparison import find_edit_comparison
 from mediaflow.desktop.presentation_workspace import (
     pending_profile_label,
     workspace_mode_catalog,
@@ -29,6 +30,27 @@ class WorkspaceViewController(ControllerFacet[WorkspaceViewScope]):
     errorReferenceChanged = Signal()
     errorHistoryChanged = Signal()
     collaborationConflictChanged = Signal()
+
+    @Property(float, notify=settingsChanged)
+    def previewPlaybackRate(self) -> float:
+        return self._session.state.desktop_settings.ui.preview_playback_rate
+
+    @Property(dict, notify=projectStateChanged)
+    def editComparison(self) -> dict:
+        binding = self._session.state.binding
+        if not binding.current or not binding.active_sequence_id:
+            return {"available": False, "showingBefore": False, "ranges": []}
+        before = find_edit_comparison(binding.current, binding.active_sequence_id)
+        if before is None:
+            return {"available": False, "showingBefore": False, "ranges": []}
+        showing_before = before.id == binding.active_sequence_id
+        assert before.cut_comparison is not None
+        return {
+            "available": True,
+            "showingBefore": showing_before,
+            "ranges": [item.model_dump() for item in before.cut_comparison.excluded_ranges]
+            if showing_before else [],
+        }
 
     @Property(list, constant=True)
     def workspaceModes(self) -> list[dict[str, object]]:
@@ -98,6 +120,14 @@ class WorkspaceViewController(ControllerFacet[WorkspaceViewScope]):
     def activeSequenceId(self) -> str:
         return self._session.state.binding.active_sequence_id
 
+    @Property(str, notify=projectStateChanged)
+    def selectedSequenceId(self) -> str:
+        binding = self._session.state.binding
+        if not binding.current or not binding.active_sequence_id:
+            return ""
+        sequence = binding.require_current().get_sequence(binding.active_sequence_id)
+        return sequence.cut_comparison.edited_sequence_id if sequence.cut_comparison else sequence.id
+
     @Property(bool, notify=projectStateChanged)
     def canArchiveActiveSequence(self) -> bool:
         if not self._session.state.binding.current or not self._session.state.binding.active_sequence_id:
@@ -106,6 +136,9 @@ class WorkspaceViewController(ControllerFacet[WorkspaceViewScope]):
         return (
             not self._session.state.binding.require_current().read_only
             and self._session.state.binding.active_sequence_id != project.main_sequence_id
+            and self._session.state.binding.require_current().get_sequence(
+                self._session.state.binding.active_sequence_id
+            ).cut_comparison is None
         )
 
     @Property(str, notify=projectStateChanged)

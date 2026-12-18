@@ -95,6 +95,7 @@ def require_download_budget(
     *,
     expected_new_bytes: int | None,
     label: str,
+    operation_peak_bytes: int | None = None,
 ) -> dict[str, Any]:
     policy = load_storage_policy()
     ownership = delivery_root_ownership(root)
@@ -105,6 +106,7 @@ def require_download_budget(
             maximum_operation_bytes=policy.download_operation_max_bytes,
             minimum_free_bytes=policy.minimum_free_bytes,
             label=label,
+            operation_peak_bytes=operation_peak_bytes,
         ),
         "ownership": ownership,
     }

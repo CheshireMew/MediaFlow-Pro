@@ -113,6 +113,7 @@ def require_operation_storage_budget(
     maximum_operation_bytes: int,
     minimum_free_bytes: int,
     label: str,
+    operation_peak_bytes: int | None = None,
 ) -> dict[str, Any]:
     if expected_new_bytes is None:
         raise RuntimeError(f"{label} storage preflight blocked: peak estimate is unknown")
@@ -123,9 +124,14 @@ def require_operation_storage_budget(
         or minimum_free_bytes <= 0
     ):
         raise ValueError("Storage budgets require non-negative estimates and positive limits")
+    if operation_peak_bytes is None:
+        operation_peak_bytes = expected_new_bytes
+    if type(operation_peak_bytes) is not int or operation_peak_bytes < expected_new_bytes:
+        raise ValueError("Operation peak must cover the remaining allocation")
     selected = Path(root).expanduser().resolve()
     usage = shutil.disk_usage(_existing_volume_path(selected))
     expected_new_bytes = allocated_growth_bound(selected, expected_new_bytes)
+    operation_peak_bytes = allocated_growth_bound(selected, operation_peak_bytes)
     projected_free = usage.free - expected_new_bytes
     report = {
         "schema": "mediaflow-storage-preflight/v2",
@@ -139,12 +145,13 @@ def require_operation_storage_budget(
             "cleanup": "report-only-until-authorized",
         },
         "expected_new_bytes": expected_new_bytes,
+        "operation_peak_bytes": operation_peak_bytes,
         "free_bytes": usage.free,
         "projected_free_bytes": projected_free,
         "cleanup_candidates": [],
     }
     failures = []
-    if expected_new_bytes > maximum_operation_bytes:
+    if operation_peak_bytes > maximum_operation_bytes:
         failures.append("operation peak exceeds the configured limit")
     if projected_free < minimum_free_bytes:
         failures.append("projected free bytes fall below the configured safety line")

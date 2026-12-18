@@ -26,6 +26,10 @@ class EditorServiceUnavailable(RuntimeError):
     pass
 
 
+class EditorServiceStopping(EditorServiceUnavailable):
+    pass
+
+
 class EditorServiceRpcError(RuntimeError):
     def __init__(self, code: int, message: str, data: Any = None):
         super().__init__(message)
@@ -157,8 +161,9 @@ def _terminate_stalled_service(discovery: ServiceDiscovery) -> None:
 
 
 class EditorServiceClient:
-    def __init__(self, discovery: ServiceDiscovery):
+    def __init__(self, discovery: ServiceDiscovery, *, paths: ServicePaths | None = None):
         self.discovery = discovery
+        self._paths = paths
 
     @classmethod
     async def connect(
@@ -179,7 +184,7 @@ class EditorServiceClient:
         while True:
             discovery = cls._live_discovery(selected)
             if discovery is not None:
-                client = cls(discovery)
+                client = cls(discovery, paths=selected)
                 try:
                     remaining = max(0.05, deadline - time.monotonic())
                     hello = await client.call(
@@ -199,7 +204,14 @@ class EditorServiceClient:
                         and hello.get("protocol_version") == SERVICE_PROTOCOL_VERSION
                         and int(hello.get("pid", 0)) == discovery.pid
                     ):
-                        return client
+                        if hello.get("accepting_requests", True):
+                            return client
+                        await asyncio.sleep(0.05)
+                        if time.monotonic() >= deadline:
+                            raise EditorServiceUnavailable(
+                                "Editor Service did not finish stopping before the deadline"
+                            )
+                        continue
                     last_error = EditorServiceUnavailable(
                         "Editor Service discovery does not match the live process"
                     )
@@ -269,6 +281,8 @@ class EditorServiceClient:
         payload_error = payload.get("error")
         if isinstance(payload_error, dict):
             data = payload_error.get("data")
+            if payload_error.get("code") == -32030:
+                raise EditorServiceStopping(str(payload_error.get("message") or "Editor Service is stopping"))
             if (
                 payload_error.get("code") == -32800
                 and isinstance(data, dict)
@@ -301,7 +315,13 @@ class EditorServiceClient:
             return await response.json(loads=json.loads)
 
     async def execute(self, request: dict[str, Any]) -> dict[str, Any]:
-        result = await self.call("operation.execute", {"request": request})
+        try:
+            result = await self.call("operation.execute", {"request": request})
+        except EditorServiceStopping:
+            if self._paths is None:
+                raise
+            replacement = await type(self).connect(paths=self._paths)
+            result = await replacement.call("operation.execute", {"request": request})
         if not isinstance(result, dict):
             raise EditorServiceUnavailable("Editor Service operation result must be an object")
         return result
@@ -436,6 +456,7 @@ class _SyncEditorServiceTransport:
         *,
         start_if_needed: bool,
         timeout_seconds: float,
+        retry_stopping: bool = True,
     ) -> Any:
         selected = ServicePaths.discover()
         lock = self._lock
@@ -471,8 +492,18 @@ class _SyncEditorServiceTransport:
                 session=session,
                 timeout_seconds=timeout_seconds,
             )
+        except EditorServiceStopping:
+            if not start_if_needed or not retry_stopping:
+                raise
+            async with lock:
+                self._client = None
+            # The server rejected admission before running any operation.
+            return await self._call_async(
+                method, params, start_if_needed=True, timeout_seconds=timeout_seconds,
+                retry_stopping=False,
+            )
         finally:
-            if method == "service.shutdown":
+            if method in {"service.shutdown", "service.shutdown_when_idle"}:
                 async with lock:
                     self._client = None
 
@@ -524,15 +555,23 @@ def close_sync_transport() -> None:
     _sync_transport.reset()
 
 
-def shutdown_sync_service() -> None:
+def shutdown_sync_service(*, when_idle: bool = False) -> None:
     paths = ServicePaths.discover()
     discovery = EditorServiceClient._live_discovery(paths)
     try:
-        call_sync(
-            "service.shutdown",
-            {"force": True},
+        result = call_sync(
+            "service.shutdown_when_idle" if when_idle else "service.shutdown",
+            {} if when_idle else {"force": True},
             start_if_needed=False,
         )
+        if when_idle and not result.get("stopping"):
+            return
+    except EditorServiceRpcError as error:
+        if not when_idle or error.code != -32602:
+            raise
+        # An older running service may still be serving another client.
+        # Never replace an unsupported idle shutdown with a forced shutdown.
+        return
     except EditorServiceUnavailable:
         pass
     finally:
@@ -546,6 +585,8 @@ def shutdown_sync_service() -> None:
         if not discovery.belongs_to_live_process():
             return
         if time.monotonic() >= deadline:
+            if when_idle:
+                return
             # The server has already accepted a forced shutdown. A disconnected
             # request may still own an uninterruptible default-executor thread
             # (for example, an FFmpeg capability probe), which otherwise keeps

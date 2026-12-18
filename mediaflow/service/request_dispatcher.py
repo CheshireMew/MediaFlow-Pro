@@ -32,11 +32,14 @@ class ServiceRequestDispatcher:
         events: EventHub | None,
         request_stop: Callable[[], None],
         execution: ServiceExecutionPools,
+        *,
+        request_idle_stop: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self._operations = operations
         self._workspaces = workspaces
         self._events, self._request_stop = events, request_stop
         self._execution = execution
+        self._request_idle_stop = request_idle_stop
         self._groups: tuple[DispatchGroup, ...] = (
             self._dispatch_system,
             self._dispatch_automation,
@@ -55,6 +58,10 @@ class ServiceRequestDispatcher:
         raise ValueError(f"Unknown JSON-RPC method: {method}")
 
     async def _dispatch_system(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "service.shutdown_when_idle":
+            if self._request_idle_stop is None:
+                raise RuntimeError("Idle service shutdown is unavailable")
+            return await self._request_idle_stop()
         if method == "system.hello":
             return {
                 "protocol": SERVICE_PROTOCOL,

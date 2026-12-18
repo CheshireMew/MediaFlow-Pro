@@ -11,6 +11,7 @@ from mediaflow.domain.project_collection import (
 from mediaflow.domain.sequence_variants import SequenceVariantGeneration, SequenceVariantPlan
 
 _OPERATION_LABELS = {
+    "project.rename": "重命名项目",
     "sequence.variant.generate": "生成交付版本",
     "timeline.clip.add": "添加片段",
     "timeline.clip.batch.add": "批量添加片段",
@@ -30,6 +31,7 @@ _OPERATION_LABELS = {
     "timeline.marker.remove": "删除语义标记",
     "subtitle.track.style.update": "调整字幕轨样式",
     "subtitle.segment.update": "调整字幕",
+    "subtitle.placements.replace": "按语音拆分显示字幕",
     "script.segment.update": "修改脚本文字或说话人",
     "script.segment.split": "拆分脚本段落",
     "script.segment.merge": "合并脚本段落",
@@ -90,9 +92,14 @@ def inspect_project(context: OperationContext) -> dict:
     return project_snapshot(context.project)
 
 
+def rename_project(context: OperationContext) -> dict:
+    return {"project": context.project.rename_project(str(context.required("name")))}
+
+
 def upgrade_project(context: OperationContext) -> dict:
     if not context.project.has_pending_project_upgrade():
         raise ValueError("The project already uses the current schema")
+    context.project.acknowledge_project_upgrade()
     return {
         "upgraded": True,
         **project_snapshot(context.project),

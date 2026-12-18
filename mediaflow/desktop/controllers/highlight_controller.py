@@ -144,11 +144,11 @@ class HighlightController(ControllerFacet[CreativeControllerScope]):
             self._session.state.binding.timeline = self._session.state.binding.require_current().timeline(
                 self._session.state.binding.active_sequence_id
             )
-        self._session.state.presentation.pending_preview_range = (candidate.start_frame, candidate.end_frame)
         if sequence_changed:
             self._session.projectors.refresh_active_sequence()
         else:
             self._session.preview.schedule()
+        self._session.updates.request_preview_range(candidate.start_frame, candidate.end_frame)
 
     @Slot(str)
     @report_ui_errors
@@ -169,14 +169,11 @@ class HighlightController(ControllerFacet[CreativeControllerScope]):
             self._session.state.binding.timeline = self._session.state.binding.require_current().timeline(
                 main_sequence_id
             )
-            self._session.state.presentation.pending_preview_range = (
-                candidate.start_frame,
-                candidate.end_frame,
-            )
             if sequence_changed:
                 self._session.projectors.refresh_active_sequence()
             else:
                 self._session.preview.schedule()
+            self._session.updates.request_preview_range(candidate.start_frame, candidate.end_frame)
             self._session._set_status("该高光区间已经位于主序列中")
             return
         editor = self._session.state.binding.require_current().timeline(main_sequence_id)

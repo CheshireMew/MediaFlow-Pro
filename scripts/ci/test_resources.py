@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 RUNTIME_TEST_SOURCES = frozenset(
     {
+        "tests/v2/infrastructure/test_export_reliability.py",
         "tests/v2/infrastructure/test_asr_cli.py",
         "tests/v2/infrastructure/test_asr_batching.py",
         "tests/v2/infrastructure/test_dubbing_runtime.py",
@@ -29,13 +30,16 @@ RUNTIME_TEST_NODE_PREFIXES = (
     "tests/v2/infrastructure/test_libass_composition.py::test_libass_renders_plain_text_multiline_and_style",
     "tests/v2/infrastructure/test_libass_composition.py::test_subtitle_cache_and_preview_use_identical_pixels",
     "tests/v2/infrastructure/test_libass_composition.py::test_qml_loads_real_libass_image_provider",
-    "tests/v2/infrastructure/test_libass_composition.py::test_export_subtitle_controls_share_the_domain_defaults",
-    "tests/v2/infrastructure/test_libass_composition.py::test_export_subtitle_selections_keep_each_tracks_style",
     "tests/v2/infrastructure/test_libass_composition.py::test_export_controls_keep_backend_quality_and_hardware_defaults",
+    "tests/v2/infrastructure/test_libass_composition.py::"
+    "test_export_subtitle_controls_share_the_domain_defaults",
+    "tests/v2/infrastructure/test_libass_composition.py::test_export_subtitle_selections_keep_each_tracks_style",
     "tests/v2/infrastructure/test_libass_composition.py::test_gpu_failure_recovers_through_real_cpu_export",
     "tests/v2/infrastructure/test_libass_composition.py::test_gpu_policy_preserves_hdr_and_forced_gpu_does_not_silently_fall_back",
     "tests/v2/infrastructure/test_libass_composition.py::test_real_transform_with_trimmed_source_uses_clip_local_frames",
     "tests/v2/infrastructure/test_multitrack_subtitles.py::test_real_export_keeps_three_styles_timing_and_frame_range",
+    "tests/v2/infrastructure/test_timeline_filmstrip.py::"
+    "test_filmstrip_seeks_between_distant_samples_and_limits_decoder_threads",
     "tests/v2/application/test_remote_timeline_cache.py::"
     "test_remote_commands_apply_the_actual_committed_patch_and_replay_invalidates_cache",
     "tests/v2/infrastructure/test_archive_recovery_contract.py::"
@@ -51,6 +55,7 @@ RUNTIME_TEST_NODE_PREFIXES = (
     "tests/v2/application/test_editor_service.py::test_async_task_receipt_recovers_after_scheduling_persistence_fault",
     "tests/v2/application/test_editor_service.py::test_task_request_releases_foreground_gate_but_keeps_real_writes_serialized",
     "tests/v2/application/test_editor_service.py::test_websocket_stream_delivers_real_task_and_committed_project_events",
+    "tests/v2/application/test_editor_service.py::test_desktop_exit_stops_service_and_releases_project",
     "tests/v2/application/test_editor_service.py::"
     "test_existing_desktop_subscription_recovers_its_workspace_after_service_restart",
     "tests/v2/application/test_editor_service.py::test_web_edit_history_survives_restart_for_single_and_batch_edits",

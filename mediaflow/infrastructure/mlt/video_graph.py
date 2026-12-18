@@ -190,7 +190,9 @@ class MltVideoGraph:
         tractor: ET.Element, *, b_track: int, duration: int, gpu_processing: bool,
     ) -> None:
         transition = ET.SubElement(
-            tractor, "transition", {"id": f"subtitle_composite_{b_track}", "in": "0", "out": str(max(0, duration - 1))},
+            tractor,
+            "transition",
+            {"id": f"subtitle_composite_{b_track}", "in": "0", "out": str(max(0, duration - 1))},
         )
         MltGraph.property(transition, "a_track", "0")
         MltGraph.property(transition, "b_track", str(b_track))

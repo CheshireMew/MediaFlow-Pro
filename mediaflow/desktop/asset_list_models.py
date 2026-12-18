@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from PySide6.QtCore import (
     QModelIndex,
@@ -90,8 +91,34 @@ class AssetFilterModel(QSortFilterProxyModel):
         self._bin_id = ""
         self._bin_ids: set[str] = set()
         self._extra_search_text: dict[str, str] = {}
+        self._project_dir: Path | None = None
         self.setDynamicSortFilter(True)
         self.setSourceModel(source_model)
+
+    def set_project_directory(self, project_dir: Path | None) -> None:
+        selected = project_dir.resolve() if project_dir is not None else None
+        if selected == self._project_dir:
+            return
+        self.beginFilterChange()
+        self._project_dir = selected
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+
+    def _is_generated_background(self, row: dict) -> bool:
+        if self._project_dir is None or row.get("kind") != "image" or not row.get("path"):
+            return False
+        path = Path(row["path"])
+        if not path.is_absolute():
+            path = self._project_dir / path
+        try:
+            relative = path.resolve().relative_to(self._project_dir)
+        except ValueError:
+            return False
+        # This reserved path is written by PortableTimelineImportService. A
+        # user-imported image named background.bmp elsewhere stays visible.
+        return re.fullmatch(
+            r"generated/portable-timeline/[0-9a-f]{16}/background\.bmp",
+            relative.as_posix(), re.IGNORECASE,
+        ) is not None
 
     @Slot(str)
     def setSearchText(self, value: str) -> None:
@@ -128,6 +155,8 @@ class AssetFilterModel(QSortFilterProxyModel):
         if not isinstance(source, AssetListModel):
             return False
         row = source.get(source_row)
+        if self._is_generated_background(row):
+            return False
         if self._bin_id == "__unfiled__" and row.get("binId"):
             return False
         if self._bin_id not in {"", "__unfiled__"} and row.get("binId") not in self._bin_ids:

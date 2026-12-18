@@ -7,6 +7,7 @@
 #include <QMap>
 #include <QMutex>
 #include <QObject>
+#include <QSize>
 #include <QString>
 #include <QWaitCondition>
 
@@ -58,6 +59,7 @@ private:
     using MltRepository = void *;
     using MltProfile = void *;
     using MltProducer = void *;
+    using MltLink = void *;
     using MltService = void *;
     using MltFrame = void *;
     using MltConsumer = void *;
@@ -90,6 +92,12 @@ private:
         using ProfileClose = void (*)(MltProfile);
         using FactoryProducer = MltProducer (*)(MltProfile, const char *, const void *);
         using FactoryConsumer = MltConsumer (*)(MltProfile, const char *, const void *);
+        using FactoryLink = MltLink (*)(const char *, const void *);
+        using ChainInit = MltProducer (*)(MltProfile);
+        using ChainSetSource = void (*)(MltProducer, MltProducer);
+        using ChainAttach = int (*)(MltProducer, MltLink);
+        using LinkClose = void (*)(MltLink);
+        using ProducerProperties = MltProperties (*)(MltProducer);
         using ProducerService = MltService (*)(MltProducer);
         using ProducerSeek = int (*)(MltProducer, MltPosition);
         using ProducerLength = MltPosition (*)(MltProducer);
@@ -121,6 +129,12 @@ private:
         ProfileClose profileClose = nullptr;
         FactoryProducer factoryProducer = nullptr;
         FactoryConsumer factoryConsumer = nullptr;
+        FactoryLink factoryLink = nullptr;
+        ChainInit chainInit = nullptr;
+        ChainSetSource chainSetSource = nullptr;
+        ChainAttach chainAttach = nullptr;
+        LinkClose linkClose = nullptr;
+        ProducerProperties producerProperties = nullptr;
         ProducerService producerService = nullptr;
         ProducerSeek producerSeek = nullptr;
         ProducerLength producerLength = nullptr;
@@ -167,6 +181,7 @@ private:
     void endConsumerCallback();
     void waitForConsumerCallbacks();
     bool decodeStillFrame(int frame);
+    void updatePreviewSize();
     bool readFrameImage(MltFrame frame, int position, QImage &image);
     static void onFrameShown(
         MltProperties owner,
@@ -184,12 +199,16 @@ private:
     MltRepository m_repository = nullptr;
     MltProfile m_previewProfile = nullptr;
     MltProducer m_previewProducer = nullptr;
+    MltProducer m_playbackProducer = nullptr;
+    MltLink m_timeRemapLink = nullptr;
     MltConsumer m_previewConsumer = nullptr;
     MltEvent m_frameShowEvent = nullptr;
     int m_position = 0;
     int m_duration = 0;
     int m_playbackStart = 0;
     int m_playbackEnd = 0;
+    int m_playbackOrigin = 0;
+    int m_playbackFrames = 0;
     int m_pendingSeekFrame = -1;
     bool m_seekScheduled = false;
     double m_fps = 30.0;
@@ -202,6 +221,8 @@ private:
     bool m_outputHdr = false;
     int m_previewWidth = 960;
     int m_previewHeight = 540;
+    QSize m_viewportSize{960, 540};
+    QSize m_profileSize;
     std::atomic<int> m_frameDuration{0};
     std::atomic<int> m_frameWidth{960};
     std::atomic<int> m_frameHeight{540};

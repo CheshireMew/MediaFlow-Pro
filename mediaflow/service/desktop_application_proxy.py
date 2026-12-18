@@ -80,6 +80,14 @@ class DesktopEditorApplication:
         return self._desktop_settings
 
     @property
+    def desktop_settings_path(self) -> Path:
+        return self._desktop_settings_repository.path
+
+    def reload_desktop_settings(self) -> DesktopSettings:
+        self._desktop_settings = self._desktop_settings_repository.reload_changes(self._desktop_settings)
+        return self._desktop_settings
+
+    @property
     def initial_runtime_tool_status(self) -> dict:
         return dict(self._initial_runtime_tool_status)
 
@@ -119,8 +127,7 @@ class DesktopEditorApplication:
         self._service_settings = accepted
 
     def replace_desktop_settings(self, settings: DesktopSettings) -> None:
-        self._desktop_settings_repository.save(settings)
-        self._desktop_settings = settings.model_copy(deep=True)
+        self._desktop_settings = self._desktop_settings_repository.save_changes(settings)
 
     def execute_read_operation(
         self,

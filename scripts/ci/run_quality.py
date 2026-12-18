@@ -63,6 +63,7 @@ RUFF_TARGETS = (
     "scripts/verify_desktop_cli_requests.py",
     "scripts/verify_license_inventory.py",
     "scripts/verify_performance.py",
+    "scripts/verify_editor_playback_performance.py",
     "scripts/verify_preview_performance.py",
     "scripts/verify_portable_distribution.py",
     "scripts/verify_reference_comparison_chain.py",

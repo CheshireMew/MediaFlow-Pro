@@ -203,7 +203,7 @@ def _operation_contract(name: str, definition: Any) -> AutomationOperationContra
     if definition.project_access in {"create", "write"}:
         required.add("request_id")
         request_schema["properties"]["request_id"] = {"type": "string", "minLength": 1}
-    if definition.project_access == "write":
+    if definition.project_access == "write" and name != "project.upgrade":
         required.add("base_revision")
         request_schema["properties"]["base_revision"] = {"type": "integer", "minimum": 0}
     if definition.project_access in {"read", "write"}:

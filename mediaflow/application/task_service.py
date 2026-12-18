@@ -166,8 +166,8 @@ class TaskService:
     ) -> Task:
         return self._lifecycle.resume(task_id, allow_existing=allow_existing)
 
-    def retry(self, task_id: str) -> Task:
-        return self._lifecycle.retry(task_id)
+    def retry(self, task_id: str, *, idempotency_key: str | None = None) -> Task:
+        return self._lifecycle.retry(task_id, idempotency_key=idempotency_key)
 
     def pause(self, task_id: str) -> None:
         self._lifecycle.pause(task_id)

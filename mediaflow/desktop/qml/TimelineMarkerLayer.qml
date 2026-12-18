@@ -65,9 +65,10 @@ Item {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 onClicked: function (mouse) {
                     mediaflow.timelineViewController.selectTimelineMarker(markerId)
-                    view.seekToFrame(frame)
-                    if (mouse.button === Qt.RightButton && view.canEdit)
+                    if (mouse.button === Qt.RightButton)
                         view.openTimelineItemContextMenu("marker", markerId, name)
+                    else
+                        view.seekToFrame(frame)
                 }
             }
         }

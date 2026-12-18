@@ -211,6 +211,7 @@ def task_message_label(code: str) -> str:
         "import_registering": QCoreApplication.translate("TaskMessageCatalog", "正在登记素材"),
         "export_compiling": QCoreApplication.translate("TaskMessageCatalog", "正在编译时间线"),
         "export_rendering": QCoreApplication.translate("TaskMessageCatalog", "正在导出时间线"),
+        "export_reusing": QCoreApplication.translate("TaskMessageCatalog", "正在复用已编码成片"),
         "export_hardware_encoder_fallback": QCoreApplication.translate(
             "TaskMessageCatalog", "硬件编码失败，正在改用软件编码"
         ),

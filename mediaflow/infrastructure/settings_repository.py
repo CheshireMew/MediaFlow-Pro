@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from mediaflow.atomic_file import atomic_write_text
@@ -32,6 +33,10 @@ _UNLOADED = object()
 
 class SettingsContentError(RuntimeError):
     """A current split settings file exists but cannot be consumed."""
+
+
+class SettingsChangedError(RuntimeError):
+    """A save raced with an external settings writer."""
 
 
 class _SettingsChangedDuringRecovery(RuntimeError):
@@ -121,7 +126,7 @@ class _SettingsRepository[DocumentT: SettingsDocument]:
                     self._loaded_digest is not _UNLOADED
                     and current_digest != self._loaded_digest
                 ):
-                    raise RuntimeError(
+                    raise SettingsChangedError(
                         f"{self.filename} 已被另一个进程修改，请重新加载后再保存"
                     )
                 atomic_write_text(
@@ -216,3 +221,83 @@ class DesktopSettingsRepository(_SettingsRepository[DesktopSettings]):
     schema_version = DESKTOP_SETTINGS_SCHEMA_VERSION
     filename = "desktop-settings.json"
     environment_variable = DESKTOP_SETTINGS_PATH_VARIABLE
+
+    def __init__(self, path: str | Path | None = None):
+        super().__init__(path)
+        self._baseline: DesktopSettings | None = None
+
+    def load(self) -> DesktopSettings:
+        settings = super().load()
+        self._baseline = settings.model_copy(deep=True)
+        return settings
+
+    def save(self, settings: DesktopSettings) -> None:
+        super().save(settings)
+        self._baseline = self.normalize(settings)
+
+    def reload_changes(self, settings: DesktopSettings) -> DesktopSettings:
+        baseline = self._baseline or self.default_settings()
+        current = self.load()
+        return DesktopSettings.model_validate(
+            _merge_desktop_changes(
+                baseline.model_dump(), settings.model_dump(), current.model_dump()
+            )
+        )
+
+    def save_changes(self, settings: DesktopSettings) -> DesktopSettings:
+        baseline = self._baseline or self.default_settings()
+        for attempt in range(3):
+            current = super().load()
+            merged = DesktopSettings.model_validate(
+                _merge_desktop_changes(
+                    baseline.model_dump(), settings.model_dump(), current.model_dump()
+                )
+            )
+            try:
+                self.save(merged)
+            except SettingsChangedError:
+                if attempt == 2:
+                    raise
+            else:
+                return merged
+        raise AssertionError("Desktop settings save did not finish")
+
+
+def _merge_desktop_changes(
+    baseline: dict[str, Any], requested: dict[str, Any], current: dict[str, Any]
+) -> dict[str, Any]:
+    """Apply local edits while retaining unrelated external changes."""
+    merged = dict(current)
+    for key in baseline.keys() | requested.keys():
+        if key not in requested:
+            merged.pop(key, None)
+        elif key not in baseline:
+            merged[key] = requested[key]
+        elif requested[key] == baseline[key]:
+            continue
+        elif key == "recent_project_paths":
+            merged[key] = _merge_recent_paths(baseline[key], requested[key], current.get(key, []))
+        elif all(isinstance(value.get(key), dict) for value in (baseline, requested, current)):
+            merged[key] = _merge_desktop_changes(baseline[key], requested[key], current[key])
+        else:
+            merged[key] = requested[key]
+    return merged
+
+
+def _merge_recent_paths(baseline: list[str], requested: list[str], current: list[str]) -> list[str]:
+    def path_key(value: str) -> str:
+        return os.path.normcase(str(Path(value).expanduser().resolve()))
+
+    baseline_keys = {path_key(path) for path in baseline}
+    requested_keys = {path_key(path) for path in requested}
+    current_keys = {path_key(path) for path in current}
+    removed = baseline_keys - requested_keys
+    merged = []
+    seen: set[str] = set()
+    for path in [*requested, *current]:
+        key = path_key(path)
+        if key in seen or key in removed or (key in baseline_keys and key not in current_keys):
+            continue
+        merged.append(path)
+        seen.add(key)
+    return merged

@@ -19,6 +19,7 @@ from mediaflow.application.timeline_editor import TimelineEditor
 from mediaflow.automation.contracts import describe_contract
 from mediaflow.cli import main
 from mediaflow.composition import EditorApplication
+from mediaflow.domain.downloads import DownloadEntry, DownloadRequest
 from mediaflow.domain.enums import (
     AssetKind,
     ExportFormat,
@@ -34,7 +35,7 @@ from mediaflow.domain.project_records import ExportHistoryRecord, ExportQualityR
 from mediaflow.domain.runtime_capabilities import RUNTIME_CAPABILITY_IDS
 from mediaflow.domain.storage_names import utf16_units
 from mediaflow.domain.subtitles import SubtitleDocument, SubtitleSegment, SubtitleWord
-from mediaflow.domain.task_commands import ImportAssetCommand
+from mediaflow.domain.task_commands import DownloadMediaCommand, ExportSequenceCommand, ImportAssetCommand
 from mediaflow.domain.tasks import ArtifactReference, ImportedAssetTaskOutcome, Task
 from mediaflow.infrastructure.project_repository import ProjectRepository
 from mediaflow.infrastructure.storage_paths import default_project_root
@@ -157,6 +158,22 @@ def test_recent_projects_disable_corrupt_databases_but_keep_upgradable_projects(
     assert rows[upgradable.name]["unavailableReason"] == ""
 
 
+def test_project_rename_uses_readable_names_in_recent_projects(tmp_path: Path) -> None:
+    application = EditorApplication()
+    root = tmp_path / "yt-hdku5f49sf4-edit"
+    with application.create_project(root, "小群直播回放"):
+        pass
+    assert application.recent_projects([str(root)]).items[0]["name"] == "小群直播回放"
+
+    name = "2023年10月28日小群直播回放精剪"
+    code, response = _run_cli_request(tmp_path, root, "project.rename", {"name": name})
+    assert code == 0, response
+    assert response["result"]["project"]["name"] == name
+    assert application.recent_projects([str(root)]).items[0]["name"] == name
+    with application.open_project(root, writable=False) as reopened:
+        assert reopened.get_project().name == name
+
+
 def test_recent_projects_use_committed_exports_instead_of_imported_sources(
     tmp_path: Path,
 ) -> None:
@@ -206,6 +223,68 @@ def test_recent_projects_use_committed_exports_instead_of_imported_sources(
 
     assert snapshot.items[0]["recentArtifact"] == str(output)
     assert snapshot.totals["recentArtifactCount"] == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("download_retry", 0), ("other_url", 1), ("other_destination", 1),
+        ("other_subtitles", 1), ("newer_failure", 1), ("pending_retry", 1),
+        ("cancelled_retry", 1), ("export_retry", 0), ("other_sequence", 1),
+        ("other_export_destination", 1),
+    ],
+)
+def test_recent_projects_only_alert_on_unresolved_task_failures(tmp_path: Path, case: str, expected: int):
+    root = tmp_path / "Recent failures"
+    with ProjectRepository.create(root, "Recent failures") as repository:
+        project = repository.projects.get_project()
+        sequence_id = project.main_sequence_id
+        if case in {"export_retry", "other_sequence", "other_export_destination"}:
+            first_command = ExportSequenceCommand(
+                sequence_id=sequence_id, output_path=str(tmp_path / "final.mp4"),
+            )
+            second_command = first_command.model_copy(update={"overwrite": True})
+            if case == "other_sequence":
+                second_command = second_command.model_copy(update={"sequence_id": "other-sequence"})
+            elif case == "other_export_destination":
+                second_command = second_command.model_copy(
+                    update={"output_path": str(tmp_path / "other.mp4")},
+                )
+        else:
+            first_command = DownloadMediaCommand(request=DownloadRequest(
+                entry=DownloadEntry(index=1, title="Recording", page_url="https://example.com/recording",
+                                    download_url="https://example.com/recording"),
+                output_directory=str(tmp_path / "downloads"), resolution="best", download_subtitles=True,
+            ))
+            request = first_command.request.model_copy(update={"resolution": "1080"})
+            if case == "other_url":
+                request = request.model_copy(update={"entry": request.entry.model_copy(update={
+                    "page_url": "https://example.com/other", "download_url": "https://example.com/other",
+                })})
+            elif case == "other_destination":
+                request = request.model_copy(update={"output_directory": str(tmp_path / "other")})
+            elif case == "other_subtitles":
+                request = request.model_copy(update={"download_subtitles": False})
+            second_command = DownloadMediaCommand(request=request)
+        task_repository = TaskRepository(repository)
+        for index, (command, status) in enumerate([
+            (first_command, TaskStatus.FAILED),
+            (second_command, {
+                "pending_retry": TaskStatus.PENDING, "cancelled_retry": TaskStatus.CANCELLED,
+            }.get(case, TaskStatus.COMPLETED)),
+        ], start=1):
+            timestamp = 3 - index if case == "newer_failure" else index
+            task_repository.create(Task(
+                project_id=project.id, sequence_id=sequence_id, command=command, status=status,
+                error="previous attempt failed" if status == TaskStatus.FAILED else None,
+                created_at=timestamp, updated_at=timestamp,
+            ))
+    snapshot = EditorApplication().recent_projects([str(root)])
+    assert snapshot.items[0]["failedTaskCount"] == expected
+    assert snapshot.totals["failedTaskCount"] == expected
+    with ProjectRepository.open(root, writable=False) as repository:
+        assert len(TaskRepository(repository).list()) == 2
+        assert sum(task.status == TaskStatus.FAILED for task in TaskRepository(repository).list()) == 1
 
 
 def _run_cli_request(

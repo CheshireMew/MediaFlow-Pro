@@ -101,27 +101,9 @@ MltPreviewItem::MltPreviewItem(QQuickItem *parent)
     connect(this, &MltPreviewItem::playbackRateRequested, m_runtime, &MltRuntime::setPlaybackRate, Qt::QueuedConnection);
     connect(this, &MltPreviewItem::volumeRequested, m_runtime, &MltRuntime::setVolume, Qt::QueuedConnection);
     connect(this, &MltPreviewItem::previewSizeRequested, m_runtime, &MltRuntime::setPreviewSize, Qt::QueuedConnection);
-    m_seekRetryTimer.setInterval(50);
-    m_seekRetryTimer.setSingleShot(true);
-    connect(&m_seekRetryTimer, &QTimer::timeout, this, [this]() {
-        if (!m_seekPending)
-            return;
-        if (m_duration <= 0) {
-            m_seekRetryTimer.start();
-            return;
-        }
-        const int expectedFrame = qBound(0, m_requestedPosition, m_duration - 1);
-        if (m_position == expectedFrame) {
-            m_seekPending = false;
-            m_seekRetryAttempts = 0;
-            return;
-        }
-        if (m_seekRetryAttempts >= 80)
-            return;
-        ++m_seekRetryAttempts;
-        emit seekRequested(expectedFrame, m_requestId.load(std::memory_order_acquire));
-        m_seekRetryTimer.start();
-    });
+    m_resizeTimer.setSingleShot(true);
+    m_resizeTimer.setInterval(80);
+    connect(&m_resizeTimer, &QTimer::timeout, this, &MltPreviewItem::updatePreviewSize);
     connect(m_runtime, &MltRuntime::frameReady, this, &MltPreviewItem::queueFrame, Qt::DirectConnection);
     connect(m_runtime, &MltRuntime::durationChanged, this, [this](int value, quint64 requestId) {
         if (requestId != m_requestId.load(std::memory_order_acquire))
@@ -305,10 +287,6 @@ void MltPreviewItem::playRange(int startFrame, int endFrame)
     clearError();
     if (!m_playing)
         m_trackPlaybackDrops.store(false, std::memory_order_release);
-    m_requestedPosition = qMax(0, startFrame);
-    m_seekPending = false;
-    m_seekRetryAttempts = 0;
-    m_seekRetryTimer.stop();
     m_queuePlaybackFrames.store(true, std::memory_order_release);
     emit playRangeRequested(
         startFrame,
@@ -326,9 +304,11 @@ void MltPreviewItem::seek(int frame)
     clearError();
     m_requestedPosition = qMax(0, frame);
     m_seekPending = true;
-    m_seekRetryAttempts = 0;
+    {
+        const QMutexLocker locker(&m_frameMutex);
+        m_pendingFrames.clear();
+    }
     emit seekRequested(frame, m_requestId.load(std::memory_order_acquire));
-    m_seekRetryTimer.start();
 }
 
 void MltPreviewItem::reload()
@@ -375,10 +355,26 @@ void MltPreviewItem::geometryChange(const QRectF &newGeometry, const QRectF &old
 {
     QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size()) {
-        emit previewSizeRequested(
-            qMax(64, qRound(newGeometry.width())),
-            qMax(64, qRound(newGeometry.height())));
+        m_resizeTimer.start();
     }
+}
+
+void MltPreviewItem::itemChange(ItemChange change, const ItemChangeData &data)
+{
+    QQuickItem::itemChange(change, data);
+    if (change == ItemSceneChange || change == ItemDevicePixelRatioHasChanged
+        || change == ItemScaleHasChanged || change == ItemTransformHasChanged) {
+        m_resizeTimer.start();
+    }
+}
+
+void MltPreviewItem::updatePreviewSize()
+{
+    const qreal pixelRatio = window() ? window()->effectiveDevicePixelRatio() : 1.0;
+    const QSizeF displayed = mapRectToScene(boundingRect()).size();
+    emit previewSizeRequested(
+        qMax(2, qCeil(displayed.width() * pixelRatio)),
+        qMax(2, qCeil(displayed.height() * pixelRatio)));
 }
 
 void MltPreviewItem::queueFrame(
@@ -442,6 +438,13 @@ void MltPreviewItem::deliverPendingFrame()
     }
     if (pending.requestId != m_requestId.load(std::memory_order_acquire))
         return;
+    const int expectedFrame = qBound(0, m_requestedPosition, qMax(0, pending.duration - 1));
+    // A completed older seek can arrive after the user has requested a newer
+    // one. It must not move the playhead or replace the requested picture.
+    if (m_seekPending && pending.position != expectedFrame)
+        return;
+    const bool seekCompleted = m_seekPending;
+    bool droppedChanged = false;
     if (pending.trackDrops
         && m_playing
         && qFuzzyCompare(qAbs(m_playbackRate), 1.0)) {
@@ -462,7 +465,7 @@ void MltPreviewItem::deliverPendingFrame()
         m_lastPlaybackFrame = pending.position;
         if (dropped > 0) {
             m_droppedFrames += dropped;
-            emit droppedFramesChanged();
+            droppedChanged = true;
         }
     } else if (!pending.trackDrops) {
         // Consumer startup can enqueue its complete prefill batch before the
@@ -470,30 +473,30 @@ void MltPreviewItem::deliverPendingFrame()
         // first presentation baseline and are not playback-time drops.
         m_pendingDroppedFrames.store(0, std::memory_order_release);
     }
-    if (m_position != pending.position) {
-        m_position = pending.position;
-        emit positionChanged();
-    }
-    const int expectedFrame = qBound(0, m_requestedPosition, qMax(0, pending.duration - 1));
-    if (!m_seekPending || pending.position == expectedFrame) {
-        m_requestedPosition = pending.position;
-        m_seekPending = false;
-        m_seekRetryAttempts = 0;
-        m_seekRetryTimer.stop();
-    }
-    if (m_duration != pending.duration) {
-        m_duration = pending.duration;
-        emit durationChanged();
-    }
+    const bool positionUpdated = m_position != pending.position || seekCompleted;
+    const bool frameSizeUpdated = m_frameSize != pending.image.size();
+    const bool durationUpdated = m_duration != pending.duration;
+    m_position = pending.position;
+    m_frameSize = pending.image.size();
+    m_requestedPosition = pending.position;
+    m_seekPending = false;
+    m_duration = pending.duration;
     if (!pending.image.isNull()) {
-        {
-            const QMutexLocker locker(&m_frameMutex);
-            if (pending.requestId != m_requestId.load(std::memory_order_acquire))
-                return;
-            m_frame = pending.image;
-        }
-        update();
+        const QMutexLocker locker(&m_frameMutex);
+        m_frame = pending.image;
     }
+    // QML notifications can reenter the event loop and issue another seek or
+    // open. Commit the complete frame first; do not overwrite those new requests
+    // with the tail of this delivery afterwards.
+    if (droppedChanged)
+        emit droppedFramesChanged();
+    if (frameSizeUpdated)
+        emit frameSizeChanged();
+    if (durationUpdated)
+        emit durationChanged();
+    if (positionUpdated)
+        emit positionChanged();
+    update();
 }
 
 void MltPreviewItem::receiveError(const QString &message, quint64 requestId)
@@ -525,8 +528,6 @@ quint64 MltPreviewItem::beginRequest(bool preservePosition)
     else if (!preservePosition) {
         m_requestedPosition = 0;
         m_seekPending = false;
-        m_seekRetryAttempts = 0;
-        m_seekRetryTimer.stop();
     }
     const quint64 requestId = m_requestId.fetch_add(1, std::memory_order_acq_rel) + 1;
     resetPresentationState(preservePosition);
@@ -540,6 +541,10 @@ void MltPreviewItem::resetPresentationState(bool preservePosition)
         m_frame = QImage();
         m_pendingFrames.clear();
         m_frameDeliveryScheduled = false;
+    }
+    if (!m_frameSize.isEmpty()) {
+        m_frameSize = QSize();
+        emit frameSizeChanged();
     }
     m_queuePlaybackFrames.store(false, std::memory_order_release);
     m_trackPlaybackDrops.store(false, std::memory_order_release);
@@ -610,7 +615,8 @@ void MltPreviewItem::openIfReady()
             m_hdrActive = active;
             emit hdrActiveChanged();
         }
-        emit previewSizeRequested(qMax(64, qRound(width())), qMax(64, qRound(height())));
+        m_resizeTimer.stop();
+        updatePreviewSize();
         emit openRequested(
             m_source,
             m_runtimeRoot,

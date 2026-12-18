@@ -220,6 +220,9 @@ class TimelineEditorDocuments(
     def projects(self) -> ProjectMetadataDocuments: ...
 
     @property
+    def subtitles(self) -> SubtitleDocuments: ...
+
+    @property
     def sequences(self) -> SequenceDocuments: ...
 
     @property

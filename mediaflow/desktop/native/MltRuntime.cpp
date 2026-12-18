@@ -1,12 +1,16 @@
 #include "MltRuntime.h"
+#include "MediaDiagnostics.h"
 
 #include <QByteArray>
 #include <QColorSpace>
 #include <QDir>
+#include <QDebug>
 #include <QFileInfo>
+#include <QFile>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QXmlStreamReader>
 #include <QSize>
 #include <QTimer>
 #include <QtMath>
@@ -207,6 +211,12 @@ bool MltRuntime::loadApi(const QString &mltLibrary)
         && resolve(m_api.profileClose, "mlt_profile_close")
         && resolve(m_api.factoryProducer, "mlt_factory_producer")
         && resolve(m_api.factoryConsumer, "mlt_factory_consumer")
+        && resolve(m_api.factoryLink, "mlt_factory_link")
+        && resolve(m_api.chainInit, "mlt_chain_init")
+        && resolve(m_api.chainSetSource, "mlt_chain_set_source")
+        && resolve(m_api.chainAttach, "mlt_chain_attach")
+        && resolve(m_api.linkClose, "mlt_link_close")
+        && resolve(m_api.producerProperties, "mlt_producer_properties")
         && resolve(m_api.producerService, "mlt_producer_service")
         && resolve(m_api.producerSeek, "mlt_producer_seek")
         && resolve(m_api.producerLength, "mlt_producer_get_length")
@@ -258,6 +268,23 @@ void MltRuntime::openGraph(
         emit errorOccurred(QStringLiteral("MLT graph was not found: %1").arg(graphPath), requestId);
         return;
     }
+    QFile graph(graphPath);
+    if (graph.open(QIODevice::ReadOnly)) {
+        QXmlStreamReader xml(&graph);
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (xml.isStartElement() && xml.name() == QLatin1String("profile")) {
+                const auto attributes = xml.attributes();
+                m_profileSize = QSize(attributes.value("width").toInt(), attributes.value("height").toInt());
+                break;
+            }
+        }
+    }
+    if (!m_profileSize.isValid() || m_profileSize.isEmpty()) {
+        emit errorOccurred(QStringLiteral("MLT graph has no valid video profile: %1").arg(graphPath), requestId);
+        return;
+    }
+    updatePreviewSize();
 
 #ifdef Q_OS_WIN
     const ScopedDllDirectory dllSearch(m_runtimeRoot);
@@ -285,6 +312,10 @@ void MltRuntime::openGraph(
         QByteArrayLiteral("libmltqt6:libmltglaxnimate-qt6:libmltopencv"));
     if (!loadApi(mltLibrary))
         return;
+
+    const QString diagnosticError = configureMediaDiagnostics(normalizedRuntimeRoot);
+    if (!diagnosticError.isEmpty())
+        qWarning("Unable to configure media diagnostics: %s", qPrintable(diagnosticError));
 
     m_sourceHdr = sourceHdr;
     m_outputHdr = outputHdr;
@@ -336,6 +367,28 @@ void MltRuntime::openGraph(
     m_position = 0;
     m_playbackStart = 0;
     m_playbackEnd = m_duration;
+    // The audio device always consumes consecutive frames at the project FPS.
+    // Remap the complete timeline upstream so both video and every audio sample
+    // cover the same source interval, including at fractional playback rates.
+    m_playbackProducer = m_api.chainInit(m_previewProfile);
+    m_timeRemapLink = m_api.factoryLink("timeremap", nullptr);
+    if (!m_playbackProducer || !m_timeRemapLink) {
+        if (m_timeRemapLink)
+            m_api.linkClose(m_timeRemapLink);
+        m_timeRemapLink = nullptr;
+        emit errorOccurred(QStringLiteral("MLT could not initialize playback time remapping"), requestId);
+        closeGraph();
+        return;
+    }
+    m_api.chainSetSource(m_playbackProducer, m_previewProducer);
+    const int attached = m_api.chainAttach(m_playbackProducer, m_timeRemapLink);
+    m_api.linkClose(m_timeRemapLink); // The chain owns the attached link.
+    if (attached != 0) {
+        m_timeRemapLink = nullptr;
+        emit errorOccurred(QStringLiteral("MLT could not attach playback time remapping"), requestId);
+        closeGraph();
+        return;
+    }
     if (!decodeStillFrame(qBound(0, initialFrame, m_duration - 1)))
         return;
     emit durationChanged(m_duration, requestId);
@@ -364,6 +417,12 @@ void MltRuntime::playRange(int startFrame, int endFrame, quint64 requestId)
         return;
     if (!m_previewProducer)
         return;
+    // Configure the new run while stopped. Consuming its seek while still
+    // playing would start the old run, stop it again, then start a second time.
+    if (m_playing) {
+        setPlaying(false);
+        closePlaybackConsumer();
+    }
     if (m_pendingSeekFrame >= 0) {
         const int pendingFrame = std::exchange(m_pendingSeekFrame, -1);
         m_seekScheduled = false;
@@ -372,10 +431,6 @@ void MltRuntime::playRange(int startFrame, int endFrame, quint64 requestId)
     }
     m_playbackStart = qBound(0, startFrame, m_duration - 1);
     m_playbackEnd = qBound(m_playbackStart + 1, endFrame, m_duration);
-    if (m_playing) {
-        setPlaying(false);
-        closePlaybackConsumer();
-    }
     startConfiguredPlayback();
 }
 
@@ -396,6 +451,10 @@ void MltRuntime::seek(int frame, quint64 requestId)
     if (!m_previewProducer)
         return;
     m_pendingSeekFrame = qBound(0, frame, m_duration - 1);
+    if (m_pendingSeekFrame < m_playbackStart || m_pendingSeekFrame >= m_playbackEnd) {
+        m_playbackStart = 0;
+        m_playbackEnd = m_duration;
+    }
     if (m_seekScheduled)
         return;
     m_seekScheduled = true;
@@ -425,7 +484,10 @@ bool MltRuntime::seekImmediately(int frame)
     m_position = qBound(0, frame, m_duration - 1);
     if (!decodeStillFrame(m_position))
         return false;
-    if (resume)
+    const bool atPlaybackEnd = m_rate > 0.0
+        ? m_position >= m_playbackEnd - 1
+        : m_position <= m_playbackStart;
+    if (resume && !atPlaybackEnd)
         startConfiguredPlayback();
     return true;
 }
@@ -486,12 +548,37 @@ void MltRuntime::setVolume(double volume)
 
 void MltRuntime::setPreviewSize(int width, int height)
 {
-    QSize requested(qMax(64, width), qMax(64, height));
-    requested.scale(QSize(640, 360), Qt::KeepAspectRatio);
+    m_viewportSize = QSize(qMax(2, width), qMax(2, height));
+    updatePreviewSize();
+}
+
+void MltRuntime::updatePreviewSize()
+{
+    if (m_profileSize.isEmpty())
+        return;
+    QSize requested = m_profileSize.scaled(m_viewportSize, Qt::KeepAspectRatio);
+    if (requested.width() > m_profileSize.width() || requested.height() > m_profileSize.height())
+        requested = m_profileSize;
+    // Video consumers and subsampled source formats require even dimensions.
+    requested.setWidth(qMax(2, requested.width() / 2 * 2));
+    requested.setHeight(qMax(2, requested.height() / 2 * 2));
+    if (requested == QSize(m_previewWidth, m_previewHeight))
+        return;
+    const bool resume = m_playing;
+    if (m_previewConsumer) {
+        setPlaying(false);
+        closePlaybackConsumer();
+    }
     m_previewWidth = requested.width();
     m_previewHeight = requested.height();
     m_frameWidth.store(m_previewWidth, std::memory_order_release);
     m_frameHeight.store(m_previewHeight, std::memory_order_release);
+    if (m_previewProducer && m_duration > 0) {
+        if (!decodeStillFrame(m_position))
+            return;
+        if (resume)
+            startConfiguredPlayback();
+    }
 }
 
 void MltRuntime::close(quint64 requestId)
@@ -523,12 +610,17 @@ void MltRuntime::closeGraph()
     m_pendingSeekFrame = -1;
     m_seekScheduled = false;
     closePlaybackConsumer();
+    m_timeRemapLink = nullptr;
+    if (m_playbackProducer && m_api.producerClose)
+        m_api.producerClose(m_playbackProducer);
+    m_playbackProducer = nullptr;
     if (m_previewProducer && m_api.producerClose)
         m_api.producerClose(m_previewProducer);
     m_previewProducer = nullptr;
     if (m_previewProfile && m_api.profileClose)
         m_api.profileClose(m_previewProfile);
     m_previewProfile = nullptr;
+    m_profileSize = QSize();
     m_position = 0;
     m_duration = 0;
     m_frameDuration.store(0, std::memory_order_release);
@@ -539,20 +631,36 @@ void MltRuntime::closeGraph()
 bool MltRuntime::startPlaybackConsumer()
 {
     closePlaybackConsumer();
-    if (!m_previewProducer || !m_previewProfile) {
+    if (!m_previewProducer || !m_previewProfile || !m_playbackProducer || !m_timeRemapLink) {
         return false;
     }
 
 #ifdef Q_OS_WIN
     const ScopedDllDirectory dllSearch(m_runtimeRoot);
 #endif
-    if (m_api.producerSeek(m_previewProducer, m_position) != 0) {
+    m_playbackOrigin = m_position;
+    const int remaining = m_rate > 0.0
+        ? m_playbackEnd - m_position
+        : m_position - m_playbackStart + 1;
+    m_playbackFrames = qMax(1, qCeil(remaining / qAbs(m_rate)));
+    MltProperties playbackProperties = m_api.producerProperties(m_playbackProducer);
+    m_api.propertiesSetInt(playbackProperties, "length", m_playbackFrames);
+    m_api.propertiesSetInt(playbackProperties, "in", 0);
+    m_api.propertiesSetInt(playbackProperties, "out", m_playbackFrames - 1);
+    const QByteArray timeMap = QByteArrayLiteral("0=")
+        + QByteArray::number(m_playbackOrigin / m_fps, 'f', 12)
+        + ';' + QByteArray::number(m_playbackFrames) + '='
+        + QByteArray::number((m_playbackOrigin + m_playbackFrames * m_rate) / m_fps, 'f', 12);
+    MltProperties remapProperties = m_api.producerProperties(m_timeRemapLink);
+    m_api.propertiesSet(remapProperties, "time_map", timeMap.constData());
+    m_api.propertiesSetInt(remapProperties, "pitch", qFuzzyCompare(qAbs(m_rate), 1.0) ? 0 : 1);
+    if (m_api.producerSeek(m_playbackProducer, 0) != 0) {
         emit errorOccurred(
             QStringLiteral("MLT seek failed at frame %1").arg(m_position),
             m_requestId.load(std::memory_order_acquire));
         return false;
     }
-    m_api.producerSetSpeed(m_previewProducer, m_rate);
+    m_api.producerSetSpeed(m_playbackProducer, 1.0);
 
     m_previewConsumer = m_api.factoryConsumer(m_previewProfile, "sdl2_audio", nullptr);
     if (!m_previewConsumer)
@@ -567,11 +675,11 @@ bool MltRuntime::startPlaybackConsumer()
 
     const int bufferFrames = qBound(24, qRound(m_fps), 60);
     MltProperties previewProperties = m_api.consumerProperties(m_previewConsumer);
-    // One negative worker keeps MLT's read-ahead active without allowing its
-    // real-time consumer to discard video frames.  A zero value disables the
-    // Windows read-ahead path entirely and makes long playback drift behind
-    // the audio device as decoding work accumulates.
-    m_api.propertiesSetInt(previewProperties, "real_time", -1);
+    // Read-ahead must follow the audio device even when a picture is late.
+    // Requiring every image to finish (-1) stretches/underruns audible playback
+    // under concurrent encoding. Positive real-time mode skips late pictures
+    // while retaining the requested image size and every audio sample.
+    m_api.propertiesSetInt(previewProperties, "real_time", 1);
     m_api.propertiesSetInt(previewProperties, "buffer", bufferFrames);
     m_api.propertiesSetInt(
         previewProperties,
@@ -582,10 +690,7 @@ bool MltRuntime::startPlaybackConsumer()
     m_api.propertiesSetInt(previewProperties, "channels", 2);
     m_api.propertiesSetInt(previewProperties, "audio_buffer", 2048);
     m_api.propertiesSetInt(previewProperties, "scrub_audio", 0);
-    m_api.propertiesSetInt(
-        previewProperties,
-        "audio_off",
-        qFuzzyCompare(m_rate, 1.0) ? 0 : 1);
+    m_api.propertiesSetInt(previewProperties, "audio_off", 0);
     m_api.propertiesSet(previewProperties, "mlt_audio_format", "s16");
     const QByteArray encodedVolume = QByteArray::number(m_volume, 'f', 4);
     m_api.propertiesSet(previewProperties, "volume", encodedVolume.constData());
@@ -618,7 +723,7 @@ bool MltRuntime::startPlaybackConsumer()
     if (!m_frameShowEvent
         || m_api.consumerConnect(
             m_previewConsumer,
-            m_api.producerService(m_previewProducer)) != 0
+            m_api.producerService(m_playbackProducer)) != 0
         || m_api.consumerStart(m_previewConsumer) != 0) {
         emit errorOccurred(
             QStringLiteral("MLT preview consumer failed to start"),
@@ -642,6 +747,8 @@ void MltRuntime::closePlaybackConsumer()
     m_waitingForMissingFrame = false;
     if (m_previewConsumer && m_api.consumerStop)
         m_api.consumerStop(m_previewConsumer);
+    if (m_playbackProducer)
+        m_api.producerSetSpeed(m_playbackProducer, 0.0);
     if (m_previewProducer)
         m_api.producerSetSpeed(m_previewProducer, 0.0);
     waitForConsumerCallbacks();
@@ -767,9 +874,15 @@ void MltRuntime::onFrameShown(
         return;
     }
 
+    const int playbackFrame = static_cast<int>(runtime->m_api.frameGetPosition(frame));
+    int timelineFrame = runtime->m_playbackOrigin + qFloor(playbackFrame * runtime->m_rate + 1e-8);
+    if (playbackFrame >= runtime->m_playbackFrames - 1)
+        timelineFrame = runtime->m_rate > 0.0
+            ? runtime->m_playbackEnd - 1
+            : runtime->m_playbackStart;
     const int position = qBound(
         0,
-        static_cast<int>(runtime->m_api.frameGetPosition(frame)),
+        timelineFrame,
         qMax(0, runtime->m_frameDuration.load(std::memory_order_acquire) - 1));
     QImage image;
     if (!runtime->readFrameImage(frame, position, image)) {

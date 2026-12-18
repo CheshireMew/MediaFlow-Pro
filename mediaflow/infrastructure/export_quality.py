@@ -46,17 +46,23 @@ class ExportQualityService:
         audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
         checks = [self._stream_check(preset, video, audio)]
         if video is not None:
-            checks.append(ExportQualityCheck(
-                key="composition", label="画面合成",
-                status="warning" if result.processing_fallback_reason else "passed",
-                summary=(result.processing_fallback_reason or (
-                    "GPU 合成" if result.processing_backend == "opengl-movit" else "CPU 合成"
-                )),
-                details={"processing_backend": result.processing_backend,
-                         "subtitle_renderer": result.subtitle_renderer,
-                         "subtitle_tracks": [item.model_dump(mode="json") for item in preset.subtitle_burn_in],
-                         "reason": result.processing_fallback_reason},
-            ))
+            checks.append(
+                ExportQualityCheck(
+                    key="composition",
+                    label="画面合成",
+                    status="warning" if result.processing_fallback_reason else "passed",
+                    summary=(
+                        result.processing_fallback_reason
+                        or ("GPU 合成" if result.processing_backend == "opengl-movit" else "CPU 合成")
+                    ),
+                    details={
+                        "processing_backend": result.processing_backend,
+                        "subtitle_renderer": result.subtitle_renderer,
+                        "subtitle_tracks": [item.model_dump(mode="json") for item in preset.subtitle_burn_in],
+                        "reason": result.processing_fallback_reason,
+                    },
+                )
+            )
         if result.hardware_fallback_used:
             checks.append(
                 ExportQualityCheck(

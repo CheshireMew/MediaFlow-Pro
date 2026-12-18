@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import sqlite3
 import threading
 from contextlib import nullcontext
@@ -8,6 +10,8 @@ from pathlib import Path
 
 from mediaflow.application.presentation_models import RecentProjectSnapshot
 from mediaflow.domain.enums import AssetKind, TaskStatus, TrackKind
+from mediaflow.domain.task_commands import BuildSequenceCommand, DownloadMediaCommand, ExportSequenceCommand
+from mediaflow.domain.tasks import Task
 from mediaflow.domain.timeline import Clip, TimelineState, Track, default_clip_media_kind
 from mediaflow.infrastructure.media_thumbnail_service import MediaThumbnailService
 from mediaflow.infrastructure.mlt import TimelineCompiler
@@ -20,6 +24,52 @@ from mediaflow.infrastructure.runtime_paths import RuntimePaths
 from mediaflow.infrastructure.task_repository import TaskRepository
 from mediaflow.infrastructure.timeline_filmstrip import FILMSTRIP_REQUESTS, TimelineFilmstripService
 from mediaflow.infrastructure.web_render_service import WebRenderService
+
+
+def _task_attention_key(task: Task) -> str:
+    command = task.command
+    if isinstance(command, DownloadMediaCommand):
+        request = command.request
+        # A later successful quality choice fulfils the same download. Keep
+        # separate sources, destinations, selectors and subtitle requests apart.
+        identity = {
+            "command_type": command.command_type,
+            "url": request.entry.download_url,
+            "selector": request.entry.selector,
+            "output_directory": os.path.normcase(str(Path(request.output_directory).resolve())),
+            "filename_prefix": request.filename_prefix,
+            "collection_title": request.collection_title,
+            "audio_only": request.resolution == "audio",
+            "download_subtitles": request.download_subtitles,
+            "subtitle_languages": sorted(request.subtitle_languages) if request.download_subtitles else [],
+        }
+    elif isinstance(command, (ExportSequenceCommand, BuildSequenceCommand)):
+        identity = {
+            "command_type": "export_sequence",
+            "sequence_id": command.sequence_id,
+            "output_path": os.path.normcase(str(Path(command.output_path).resolve())),
+            "format": command.format.value,
+        }
+    else:
+        identity = command.model_dump(mode="json", exclude={"workflow"})
+    return json.dumps(
+        {"sequence_id": task.sequence_id, "command": identity, "inputs": sorted(task.input_asset_ids)},
+        ensure_ascii=False, sort_keys=True,
+    )
+
+
+def _unresolved_failed_task_count(tasks: list[Task]) -> int:
+    completed: set[str] = set()
+    failed = 0
+    for task in sorted(tasks, key=lambda item: (item.created_at, item.updated_at, item.id), reverse=True):
+        if task.status not in {TaskStatus.COMPLETED, TaskStatus.FAILED}:
+            continue
+        key = _task_attention_key(task)
+        if task.status == TaskStatus.COMPLETED:
+            completed.add(key)
+        elif key not in completed:
+            failed += 1
+    return failed
 
 
 class ProjectPresentationService:
@@ -167,11 +217,10 @@ class ProjectPresentationService:
             if item["available"]:
                 try:
                     with ProjectRepository.open(path, writable=False) as repository:
+                        item["name"] = repository.projects.get_project().name
                         tasks = TaskRepository(repository).list()
                         item["runningTaskCount"] = sum(task.status.is_active for task in tasks)
-                        item["failedTaskCount"] = sum(
-                            task.status == TaskStatus.FAILED for task in tasks
-                        )
+                        item["failedTaskCount"] = _unresolved_failed_task_count(tasks)
                         item["offlineAssetCount"] = sum(
                             not repository.assets.resolve_asset_path(asset).is_file()
                             for asset in repository.assets.list_assets()

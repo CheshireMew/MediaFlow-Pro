@@ -16,6 +16,8 @@ from mediaflow.domain.asr import AsrResult, AsrSegment, AsrWord
 from mediaflow.domain.enums import AssetKind, TrackKind
 from mediaflow.domain.model_base import new_id, now_ms
 from mediaflow.domain.subtitles import (
+    FixedSubtitleTimelineState,
+    FixedSubtitleTrackLink,
     SubtitleDocument,
     SubtitlePlacement,
     SubtitleSegment,
@@ -701,6 +703,57 @@ class SubtitleRepository(ProjectRepositoryComponent):
             item.id: item for track_id in track_ids for item in self.list_subtitle_placements(track_id)
         }
         return [by_track[item.id] for item in placements]
+
+    def capture_fixed_subtitle_timeline(self, track_ids: list[str]) -> FixedSubtitleTimelineState:
+        selected = sorted(set(track_ids))
+        links: list[FixedSubtitleTrackLink] = []
+        placements: list[SubtitlePlacement] = []
+        for track_id in selected:
+            links.extend(
+                FixedSubtitleTrackLink(**dict(row))
+                for row in self._fetchall(
+                    """SELECT track_id, document_id, offset_frames, source_start_frame, source_end_frame
+                       FROM subtitle_track_document WHERE track_id=? AND follow_clips=0
+                       ORDER BY document_id""",
+                    (track_id,),
+                )
+            )
+            placements.extend(
+                item for item in self.list_subtitle_placements(track_id) if item.clip_id is None
+            )
+        return FixedSubtitleTimelineState(track_ids=selected, links=links, placements=placements)
+
+    def restore_fixed_subtitle_timeline(self, state: FixedSubtitleTimelineState) -> None:
+        selected = set(state.track_ids)
+        if (
+            any(link.track_id not in selected for link in state.links)
+            or any(item.track_id not in selected for item in state.placements)
+        ):
+            raise ValueError("Subtitle state belongs to another track")
+        if any(item.clip_id is not None for item in state.placements):
+            raise ValueError("Fixed subtitle state cannot contain clip-linked placements")
+        with self.transaction() as connection:
+            for track_id in state.track_ids:
+                track = connection.execute("SELECT kind FROM track WHERE id=?", (track_id,)).fetchone()
+                if track is None or track["kind"] != TrackKind.SUBTITLE.value:
+                    raise ValueError("Subtitle state requires subtitle tracks")
+                connection.execute(
+                    "DELETE FROM subtitle_placement WHERE track_id=? AND clip_id IS NULL", (track_id,),
+                )
+                connection.execute(
+                    "DELETE FROM subtitle_track_document WHERE track_id=? AND follow_clips=0", (track_id,),
+                )
+            for link in state.links:
+                connection.execute(
+                    """INSERT INTO subtitle_track_document(track_id, document_id, follow_clips,
+                           offset_frames, source_start_frame, source_end_frame) VALUES (?, ?, 0, ?, ?, ?)""",
+                    (
+                        link.track_id, link.document_id, link.offset_frames,
+                        link.source_start_frame, link.source_end_frame,
+                    ),
+                )
+            self.add_subtitle_placements(state.placements)
+            self._touch_project(connection)
 
     def apply_subtitle_placement_to_document(
         self,

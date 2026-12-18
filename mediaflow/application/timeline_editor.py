@@ -4,17 +4,20 @@ from collections.abc import Iterable
 
 from mediaflow.application.edit_history import ProjectEditHistory
 from mediaflow.application.ports import TimelineEditorDocuments
+from mediaflow.application.subtitle_timeline_editing import SubtitleTimelineEditing
 from mediaflow.application.timeline_change_session import TimelineChangeSession
 from mediaflow.application.timeline_clip_editing import TimelineClipEditing
 from mediaflow.application.timeline_clip_placement import TimelineClipPlacement
 from mediaflow.application.timeline_marker_editing import TimelineMarkerRangeEditing
 from mediaflow.application.timeline_multicam_editing import TimelineMulticamEditing
 from mediaflow.application.timeline_review_editing import TimelineReviewEditing
+from mediaflow.application.timeline_ripple import RippleDeletePolicy
 from mediaflow.application.timeline_snapping import snap_frame
 from mediaflow.application.timeline_structure_editing import TimelineStructureEditing
 from mediaflow.application.timeline_track_editing import TimelineTrackEditing
 from mediaflow.application.timeline_visual_editing import TimelineVisualEditing
 from mediaflow.domain.collaboration import ActorIdentity
+from mediaflow.domain.edit_comparison import SequenceCutComparison
 from mediaflow.domain.enums import (
     MaskShapeKind,
     TrackKind,
@@ -36,6 +39,7 @@ from mediaflow.domain.review import (
     ReviewSnapshot,
     ReviewThread,
 )
+from mediaflow.domain.subtitles import SubtitlePlacement, SubtitlePlacementReplacement
 from mediaflow.domain.timeline import (
     Clip,
     ClipAddRequest,
@@ -67,6 +71,9 @@ class TimelineEditor:
         self.sequence_id = sequence_id
         self._changes = TimelineChangeSession(repository, sequence_id, history)
         self.history = self._changes.history
+        self._subtitle_timeline_editing = SubtitleTimelineEditing(
+            repository.subtitles, self.history, sequence_id,
+        )
         self._visual_editing = TimelineVisualEditing(
             repository,
             lambda: self.state,
@@ -760,7 +767,38 @@ class TimelineEditor:
     def apply_ripple_delete_intervals(
         self, intervals: Iterable[tuple[int, int]], *, label: str = "按转录计划波纹剪辑"
     ) -> None:
-        return self._clip_editing.apply_ripple_delete_intervals(intervals, label=label)
+        normalized = sorted(set(intervals), reverse=True)
+        preview = self.state
+        effective = []
+        for start, end in normalized:
+            effective.append((max(0, start), min(preview.duration_frames, end)))
+            RippleDeletePolicy.apply(preview, start, end)
+        before = self._subtitle_timeline_editing.capture(self.state)
+        checkpoint = self.history.checkpoint()
+        try:
+            with self.repository.transaction():
+                self._clip_editing.apply_ripple_delete_intervals(normalized, label=label)
+                self._subtitle_timeline_editing.apply_cuts(before, effective, label=label)
+                self.history.squash_since(checkpoint, label=label)
+        except BaseException:
+            self.history.restore(checkpoint)
+            self.reload()
+            raise
+
+    def apply_subtitle_cuts(self, intervals: Iterable[tuple[int, int]]) -> None:
+        before = self._subtitle_timeline_editing.capture(self.state)
+        self._subtitle_timeline_editing.apply_cuts(before, intervals, label="同步剪辑后的字幕")
+
+    def set_cut_comparison(self, comparison: SequenceCutComparison) -> None:
+        def mutate(state: TimelineState) -> None:
+            state.sequence = state.sequence.model_copy(update={"cut_comparison": comparison})
+
+        self._changes.commit_change("更新剪辑前对照", mutate, allow_locked_changes=True)
+
+    def replace_subtitle_placements(
+        self, replacements: list[SubtitlePlacementReplacement],
+    ) -> list[SubtitlePlacement]:
+        return self._subtitle_timeline_editing.replace_placements(self.state, replacements)
 
     def undo(self) -> TimelineState:
         return self._changes.undo()

@@ -129,3 +129,34 @@ class SubtitlePlacement(DomainModel):
         if self.start_frame < 0 or self.end_frame <= self.start_frame:
             raise ValueError("Subtitle placement must have a positive frame range")
         return self
+
+
+class FixedSubtitleTrackLink(DomainModel):
+    track_id: str
+    document_id: str
+    offset_frames: int = 0
+    source_start_frame: int | None = None
+    source_end_frame: int | None = None
+
+
+class FixedSubtitleTimelineState(DomainModel):
+    track_ids: list[str]
+    links: list[FixedSubtitleTrackLink]
+    placements: list[SubtitlePlacement]
+
+
+class SubtitlePlacementPart(DomainModel):
+    start_frame: int = Field(ge=0)
+    end_frame: int = Field(gt=0)
+    text: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def positive_range(self) -> SubtitlePlacementPart:
+        if self.end_frame <= self.start_frame or not self.text.strip():
+            raise ValueError("字幕显示片段必须有文字和正向时间范围")
+        return self
+
+
+class SubtitlePlacementReplacement(DomainModel):
+    placement_id: str = Field(min_length=1)
+    parts: list[SubtitlePlacementPart] = Field(max_length=100)

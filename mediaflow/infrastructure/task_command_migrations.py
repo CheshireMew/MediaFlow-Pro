@@ -66,7 +66,11 @@ def migrate_stored_task_command(
             workflow=workflow,
         )
     if task_kind == TaskKind.EXPORT:
-        preset = ExportPreset.model_validate(upgrade_export_presets(values["preset"])) if values.get("preset") else None
+        preset = (
+            ExportPreset.model_validate(upgrade_export_presets(values["preset"]))
+            if values.get("preset")
+            else None
+        )
         if values.get("candidate_ids"):
             return ExportHighlightsCommand(
                 sequence_id=str(values["sequence_id"]),

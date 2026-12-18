@@ -35,6 +35,7 @@ class PreviewGraphCoordinator(SessionCoordinator[PreviewGraphCoordinatorContext]
         self._preview_timer.timeout.connect(self.compile)
         self._web_attempts: dict[tuple[int, str, str], str] = {}
         self._retry_requested = False
+        self._scheduled_scope: tuple[int, str] | None = None
 
     def retry(self) -> None:
         self._web_attempts.clear()
@@ -61,17 +62,23 @@ class PreviewGraphCoordinator(SessionCoordinator[PreviewGraphCoordinatorContext]
         )
         if (
             not self._context.state.binding.current
-            or not self._context.state.binding.timeline
+            or timeline is None
             or resolved_clip_count == 0
         ):
             self._preview_timer.stop()
+            self._scheduled_scope = None
             self._set_preview_status("empty")
             if self._context.state.presentation.preview_graph_path:
                 self._context.state.presentation.preview_graph_path = ""
                 self._context.updates.commit(preview_graph=True)
             return
         self._set_preview_status("preparing")
-        self._preview_timer.setInterval(preview_graph_idle_delay_ms(resolved_clip_count))
+        scope = (self._context.state.binding.generation, timeline.state.sequence.id)
+        # Opening a project or switching sequences has no burst of edits to
+        # debounce. Yield to the UI once, then prepare its first picture.
+        delay = 0 if scope != self._scheduled_scope else preview_graph_idle_delay_ms(resolved_clip_count)
+        self._scheduled_scope = scope
+        self._preview_timer.setInterval(delay)
         self._preview_timer.start()
 
     @Slot()

@@ -9,6 +9,7 @@ Button {
     property bool primary: false
     property bool danger: false
     property bool quiet: false
+    property bool outlined: false
     property bool compact: false
     readonly property color foregroundColor: {
         if (!control.enabled)
@@ -40,7 +41,8 @@ Button {
             return Theme.selectionSoft
         if (control.hovered)
             return Theme.controlHover
-        return control.quiet ? Theme.transparent : Theme.control
+        return control.quiet ? Theme.transparent
+            : control.outlined ? Theme.field : Theme.control
     }
     implicitHeight: compact ? Theme.controlHeightCompact : Theme.controlHeight
     leftPadding: compact ? 10 : 14
@@ -68,7 +70,7 @@ Button {
             ? Theme.danger
             : control.quiet
             ? Theme.transparent
-            : control.hovered
+            : control.hovered || control.outlined
             ? Theme.borderStrong
             : Theme.borderSubtle
         border.width: control.activeFocus ? 2 : 1

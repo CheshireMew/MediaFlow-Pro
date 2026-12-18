@@ -70,6 +70,7 @@ class TimelineSubtitleProjectorContext:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceProjectorContext:
+    parent: QObject
     discover_encoder_policy_options: Callable[..., list[dict[str, Any]]]
     installed_asr_models: Callable[..., frozenset[str]]
     recent_projects: Callable[..., RecentProjectSnapshot]
@@ -150,12 +151,15 @@ class RuntimeToolOperationsContext:
 @dataclass(frozen=True, slots=True)
 class SettingsPersistenceContext:
     parent: QObject
+    desktop_settings_path: Path
+    reload_desktop_settings: Callable[[], DesktopSettings]
     read_desktop_settings: Callable[[], DesktopSettings]
     replace_desktop_settings: Callable[..., None]
     replace_service_settings: Callable[..., None]
     read_service_settings: Callable[[], ServiceSettings]
     set_status: Callable[..., None]
     refresh_settings_models: Callable[..., None]
+    refresh_recent_projects: Callable[..., None]
     state: DesktopSessionState
     updates: SessionUpdates
 

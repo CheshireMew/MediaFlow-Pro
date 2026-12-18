@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "."
 import "components"
+import "TimeDisplay.js" as TimeDisplay
 
 Rectangle {
     id: root
@@ -57,7 +58,7 @@ Rectangle {
                 ++index) {
             const sequence = mediaflow.workspaceViewController.sequencesModel.get(index);
             if (String(sequence.sequenceId)
-                    === String(mediaflow.workspaceViewController.activeSequenceId))
+                    === String(mediaflow.workspaceViewController.selectedSequenceId))
                 return String(sequence.displayName);
         }
         return qsTr("主时间线");
@@ -256,8 +257,10 @@ Rectangle {
                     InfoRow {
                         Layout.leftMargin: 18
                         Layout.rightMargin: 18
-                        labelText: qsTr("总帧数")
-                        valueText: String(mediaflow.workspaceViewController.timelineDurationFrames)
+                        labelText: qsTr("时长")
+                        valueText: TimeDisplay.format(mediaflow.workspaceViewController.timelineDurationFrames,
+                            mediaflow.workspaceViewController.profileFpsNumerator,
+                            mediaflow.workspaceViewController.profileFpsDenominator)
                     }
 
                     Item { Layout.fillHeight: true; Layout.minimumHeight: 12 }

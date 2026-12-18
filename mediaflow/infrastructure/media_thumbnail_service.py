@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import subprocess
+from fractions import Fraction
 from pathlib import Path
 
 from mediaflow.atomic_file import native_temporary_sibling
@@ -13,6 +14,7 @@ from mediaflow.domain.storage_names import (
     content_addressed_child_path,
     require_windows_interop_path,
 )
+from mediaflow.domain.timebase import frames_to_seconds
 
 from .ffmpeg_runner import FfmpegRunner
 from .project_repository import ProjectRepository
@@ -113,7 +115,7 @@ class MediaThumbnailService:
         signature = hashlib.sha256(
             "|".join(
                 (
-                    "capture-v1",
+                    "capture-v2",
                     asset.id,
                     asset.fingerprint.edge_sha256 if asset.fingerprint else "",
                     str(bounded_frame),
@@ -132,14 +134,18 @@ class MediaThumbnailService:
             return destination.resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = native_temporary_sibling(destination, label="capture")
-        seconds = bounded_frame * profile.fps_denominator / profile.fps_numerator
+        seconds = frames_to_seconds(bounded_frame, profile.fps_numerator, profile.fps_denominator)
+        if asset.kind == AssetKind.VIDEO and asset.metadata.fps_numerator:
+            source_fps = Fraction(asset.metadata.fps_numerator, asset.metadata.fps_denominator or 1)
+            source_frame = seconds * source_fps
+            seconds = Fraction(source_frame.numerator // source_frame.denominator, 1) / source_fps
         try:
             if not self._render_frame(
                 source,
                 temporary,
                 asset.metadata.width or profile.width,
                 asset.metadata.height or profile.height,
-                seek_seconds=seconds,
+                seek_seconds=float(seconds),
             ):
                 raise RuntimeError("无法从素材解码当前画面")
             temporary.replace(destination)
@@ -187,11 +193,15 @@ class MediaThumbnailService:
             "-y",
             "-loglevel",
             "error",
-            "-i",
-            str(source),
+            "-filter_threads",
+            "1",
         ]
         if seek_seconds > 0:
-            command.extend(["-ss", f"{seek_seconds:.6f}"])
+            # Seeking just beyond a source frame discards it, including the last
+            # frame when the project and source use different frame clocks.
+            microseconds = int(seek_seconds * 1_000_000)
+            command.extend(["-ss", f"{microseconds // 1_000_000}.{microseconds % 1_000_000:06d}"])
+        command.extend(["-threads", "1", "-i", str(source)])
         command.extend(
             [
                 "-map",
@@ -199,6 +209,8 @@ class MediaThumbnailService:
                 "-frames:v",
                 "1",
                 "-an",
+                "-threads",
+                "1",
                 "-vf",
                 video_filter,
                 "-q:v",

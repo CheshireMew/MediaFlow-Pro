@@ -70,6 +70,11 @@ class ProjectMetadataRepository(ProjectRepositoryComponent):
             self._touch_project(connection)
         return self.get_project()
 
+    def acknowledge_schema_upgrade(self) -> None:
+        """Give a schema-only upgrade its own revision and modification time."""
+        with self.transaction() as connection:
+            self._touch_project(connection)
+
     def set_workflow_auto_continue(self, value: bool | None) -> Project:
         stored = -1 if value is None else int(value)
         with self.transaction() as connection:

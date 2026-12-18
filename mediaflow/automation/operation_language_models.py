@@ -5,11 +5,18 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from mediaflow.domain.dubbing import DubbingSession, DubbingSettings
+from mediaflow.domain.edit_comparison import CutFrameRange
 from mediaflow.domain.model_base import DomainModel
 from mediaflow.domain.project_records import ProjectVersionRecord
 from mediaflow.domain.settings import AsrSettings
 from mediaflow.domain.speech_review import ProjectSpeechReviewInspection, SpeechReviewRules
-from mediaflow.domain.subtitles import SubtitleDocument, SubtitleSegment, SubtitleWord
+from mediaflow.domain.subtitles import (
+    SubtitleDocument,
+    SubtitlePlacement,
+    SubtitlePlacementReplacement,
+    SubtitleSegment,
+    SubtitleWord,
+)
 from mediaflow.domain.transcript_edits import (
     TranscriptEditPlan,
     TranscriptEditRequest,
@@ -57,6 +64,14 @@ class SubtitleSegmentUpdateArguments(DomainModel):
 
 class TranscriptGetArguments(SequenceArguments):
     document_id: str | None = None
+
+
+class SubtitlePlacementsReplaceArguments(SequenceArguments):
+    replacements: list[SubtitlePlacementReplacement] = Field(min_length=1, max_length=5000)
+
+
+class SubtitlePlacementsReplaceResult(DomainModel):
+    placements: list[SubtitlePlacement]
 
 
 class ScriptSegmentUpdateArguments(DomainModel):
@@ -185,8 +200,18 @@ class SubtitleDocumentWithSegments(SubtitleDocument):
     segments: list[SubtitleSegment]
 
 
+class TimelineSubtitlePlacement(SubtitlePlacement):
+    document_id: str
+    text: str
+
+
 class SubtitleListResult(DomainModel):
     documents: list[SubtitleDocumentWithSegments]
+    placements: list[TimelineSubtitlePlacement]
+
+
+class SubtitleCutApplyArguments(SequenceArguments):
+    ranges: list[CutFrameRange] = Field(min_length=1)
 
 
 class SubtitleSegmentResult(DomainModel):

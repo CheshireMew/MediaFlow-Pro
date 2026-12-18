@@ -6,6 +6,7 @@ from mediaflow.application.sequence_copy_planner import (
     SequenceCopyPlanner,
 )
 from mediaflow.application.sequence_variant_merge import SequenceVariantMerger
+from mediaflow.domain.edit_comparison import CutFrameRange, SequenceCutComparison
 from mediaflow.domain.enums import AssetKind
 from mediaflow.domain.model_base import now_ms
 from mediaflow.domain.project import ProjectProfile, Sequence
@@ -29,6 +30,46 @@ class SequenceService:
     def __init__(self, repository: SequenceServiceDocuments):
         self.repository = repository
         self._copy_planner = SequenceCopyPlanner(repository)
+
+    def prepare_cut_comparison(
+        self,
+        source: TimelineState,
+        ranges: list[CutFrameRange],
+    ) -> PreparedShortSequence:
+        if source.sequence.cut_comparison is not None:
+            raise ValueError("请在剪辑后视图中修改内容")
+        merged: list[CutFrameRange] = []
+        for item in sorted(ranges, key=lambda item: item.start_frame):
+            if merged and item.start_frame <= merged[-1].end_frame:
+                merged[-1] = CutFrameRange(
+                    start_frame=merged[-1].start_frame,
+                    end_frame=max(merged[-1].end_frame, item.end_frame),
+                )
+            else:
+                merged.append(item)
+        comparison = SequenceCutComparison(
+            edited_sequence_id=source.sequence.id,
+            source_duration_frames=source.duration_frames,
+            excluded_ranges=merged,
+        )
+        name = f"{source.sequence.name} · 剪辑前"
+        destination = self.repository.sequences.prepare_short_sequence(name, source.sequence.profile)
+        prepared = self._copy_planner.prepare(
+            source,
+            TimelineRange(
+                sequence_id=source.sequence.id,
+                start_frame=0,
+                end_frame=source.duration_frames,
+                name=name,
+            ),
+            name=name,
+            destination_sequence=destination,
+            destination_is_new=True,
+        )
+        prepared.state.sequence = prepared.state.sequence.model_copy(
+            update={"cut_comparison": comparison}
+        )
+        return prepared
 
     def create_short_from_range(
         self,

@@ -616,6 +616,7 @@ def timeline_structure_scope(session: ProjectSession) -> TimelineStructureScope:
 def timeline_view_scope(session: ProjectSession) -> TimelineViewScope:
     return TimelineViewScope(
         **_support(session),
+        cancel_filmstrip=session.lifecycle.cancel_filmstrip,
         project_binding=session.state.binding,
         presentation_state=session.state.presentation,
         request_state=session.state.requests,

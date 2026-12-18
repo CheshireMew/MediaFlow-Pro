@@ -31,15 +31,15 @@ from mediaflow.infrastructure.mlt.export_types import (
     MltExportRequest,
 )
 from mediaflow.infrastructure.output_reservation import output_set_transaction
-from mediaflow.infrastructure.project_cache_budget import reserve_project_cache
-from mediaflow.infrastructure.project_cache_reservations import ProjectCacheReservation
 from mediaflow.infrastructure.runtime_paths import RuntimePaths
-from mediaflow.infrastructure.storage_estimates import estimate_video_cache_bytes
+from mediaflow.infrastructure.segmented_export_storage import (
+    EXPORT_WORKING_RESERVE_BYTES,
+    SegmentedExportStorage,
+)
 from mediaflow.infrastructure.web_render_service import WebRenderService
 from mediaflow.infrastructure.web_render_target import WEB_RENDERER_VERSION
 
 BUILD_PROTOCOL_VERSION = 5
-AUTO_SEGMENT_SECONDS = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,9 +92,9 @@ class SegmentedExportService:
         check_cancelled=None,
     ) -> SequenceBuildResult:
         self.exporter.preflight(state, preset, output_path, overwrite=overwrite)
-        total_frames, reservation = self._prepare_build(state, preset, units)
-        with reservation:
-            check = check_cancelled or (lambda: None)
+        total_frames, storage = self._prepare_build(state, preset, units, check_cancelled=check_cancelled)
+        with storage.reservation:
+            check = storage.check
             video_preset = preset.model_copy(
                 update={
                     "name": f"{preset.name} / cached visual unit",
@@ -110,12 +110,14 @@ class SegmentedExportService:
                 video_preset,
                 progress=progress,
                 check_cancelled=check,
+                storage=storage,
             )
             audio_result = self._build_audio_master(
                 state,
                 preset,
                 progress=progress,
                 check_cancelled=check,
+                storage=storage,
             )
             check()
             assembly = self._prepare_assembly(
@@ -125,7 +127,9 @@ class SegmentedExportService:
                 audio_result,
                 total_frames,
                 check_cancelled=check,
+                storage=storage,
             )
+            storage.check_delivery(assembly.path, output_path)
             output, final_probe, subtitle_files = self.exporter.publish_existing(
                 state, preset, assembly.path, output_path, overwrite=overwrite,
             )
@@ -139,74 +143,14 @@ class SegmentedExportService:
                 subtitle_files,
             )
 
-    @staticmethod
-    def automatic_units(state: TimelineState) -> list[SequenceBuildUnit]:
-        """Create stable fixed-time units for ordinary repeated exports."""
-
-        unit_frames = SegmentedExportService._automatic_unit_frames(state)
-        return [
-            SequenceBuildUnit(
-                id=f"auto-{start_frame:012d}-{end_frame:012d}",
-                start_frame=start_frame,
-                end_frame=end_frame,
-            )
-            for start_frame in range(0, state.duration_frames, unit_frames)
-            for end_frame in (min(state.duration_frames, start_frame + unit_frames),)
-        ]
-
-    @classmethod
-    def can_build_automatically(
-        cls,
-        state: TimelineState,
-        preset: ExportPreset,
-    ) -> bool:
-        return (
-            preset.format != ExportFormat.AUDIO
-            and state.sequence.in_out is None
-            and state.duration_frames >= 2 * cls._automatic_unit_frames(state)
-            and len(cls.automatic_units(state)) >= 2
-        )
-
-    @staticmethod
-    def _automatic_unit_frames(state: TimelineState) -> int:
-        profile = state.sequence.profile
-        return max(
-            1,
-            ceil(
-                AUTO_SEGMENT_SECONDS
-                * profile.fps_numerator
-                / profile.fps_denominator
-            ),
-        )
-
-    def build_automatic(
-        self,
-        state: TimelineState,
-        preset: ExportPreset,
-        output_path: str | Path,
-        *,
-        overwrite: bool,
-        progress=None,
-        check_cancelled=None,
-    ) -> SequenceBuildResult:
-        if not self.can_build_automatically(state, preset):
-            raise ValueError("Sequence is not eligible for automatic segmented export")
-        return self.build(
-            state,
-            preset,
-            self.automatic_units(state),
-            output_path,
-            overwrite=overwrite,
-            progress=progress,
-            check_cancelled=check_cancelled,
-        )
-
     def _prepare_build(
         self,
         state: TimelineState,
         preset: ExportPreset,
         units: list[SequenceBuildUnit],
-    ) -> tuple[int, ProjectCacheReservation]:
+        *,
+        check_cancelled=None,
+    ) -> tuple[int, SegmentedExportStorage]:
         if preset.format == ExportFormat.AUDIO:
             raise ValueError("Segmented export requires a video preset")
         self._validate_units(state, units)
@@ -214,16 +158,11 @@ class SegmentedExportService:
         project_cache = self.paths.project_cache_dir(self.documents.project_dir)
         return (
             total_frames,
-            reserve_project_cache(
+            SegmentedExportStorage(
                 project_cache,
                 self.documents.project_dir,
-                expected_new_bytes=estimate_video_cache_bytes(
-                    state.sequence.profile.width,
-                    state.sequence.profile.height,
-                    total_frames,
-                ),
-                label="MediaFlow segmented export cache",
                 case_sensitive_paths=self.paths.target.case_sensitive_paths,
+                check_cancelled=check_cancelled,
             ),
         )
 
@@ -236,6 +175,7 @@ class SegmentedExportService:
         total_frames: int,
         *,
         check_cancelled,
+        storage: SegmentedExportStorage,
     ) -> _PreparedAssembly:
         assembly_key = self._hash_document(
             {
@@ -266,6 +206,18 @@ class SegmentedExportService:
         status: Literal["assembled", "reused"] = "reused"
         if cached is None:
             status = "assembled"
+            audio_bytes = 0
+            if audio.output_path is not None:
+                if str(preset.audio_codec).startswith("pcm_") or preset.audio_codec in {"flac", "alac"}:
+                    audio_bytes = audio.output_path.stat().st_size * 2
+                else:
+                    audio_bytes = ceil(
+                        total_frames / state.sequence.profile.fps * preset.audio_bitrate / 8 * 1.25
+                    )
+            storage.begin_write(expected_new_bytes=(
+                ceil(sum(item.output_path.stat().st_size for item in units) * 1.05)
+                + audio_bytes + EXPORT_WORKING_RESERVE_BYTES
+            ))
             self._assemble_units(
                 state,
                 preset,
@@ -282,6 +234,7 @@ class SegmentedExportService:
                 assembly_key,
                 total_frames,
             )
+            storage.end_write()
         return _PreparedAssembly(
             path=path,
             concat_path=concat_path,
@@ -436,6 +389,7 @@ class SegmentedExportService:
         *,
         progress,
         check_cancelled,
+        storage: SegmentedExportStorage,
     ) -> list[SequenceBuildUnitResult]:
         results: dict[str, SequenceBuildUnitResult] = {}
         misses: list[_PreparedUnit] = []
@@ -494,6 +448,7 @@ class SegmentedExportService:
                 )
             )
         if requests:
+            storage.begin_write()
             rendered = self.exporter.export_many(
                 tuple(requests),
                 overwrite=True,
@@ -524,6 +479,7 @@ class SegmentedExportService:
                     hardware_failure_details=render.hardware_failure_details,
                     archived_failed_outputs=render.archived_failed_outputs,
                 )
+            storage.end_write()
         ordered = [results[item.unit.id] for item in units]
         if progress is not None:
             progress(
@@ -543,6 +499,7 @@ class SegmentedExportService:
         *,
         progress,
         check_cancelled,
+        storage: SegmentedExportStorage,
     ) -> SequenceBuildAudioResult:
         if final_preset.audio_codec is None:
             return SequenceBuildAudioResult("absent", None, None, None)
@@ -593,6 +550,11 @@ class SegmentedExportService:
             check_cancelled=check_cancelled,
         )
         output.parent.mkdir(parents=True, exist_ok=True)
+        profile = state.sequence.profile
+        storage.begin_write(expected_new_bytes=(
+            ceil(frames / profile.fps * profile.audio_sample_rate * profile.audio_channels * 3)
+            + EXPORT_WORKING_RESERVE_BYTES
+        ))
         self.exporter.export(
             audio_state,
             audio_preset,
@@ -604,6 +566,7 @@ class SegmentedExportService:
             duration_frames=frames,
         )
         cached = self._write_cache(output, manifest, key, frames)
+        storage.end_write()
         return SequenceBuildAudioResult(
             "rendered",
             key,

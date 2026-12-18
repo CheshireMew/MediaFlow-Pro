@@ -2,17 +2,22 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import ".."
+import "../TimeDisplay.js" as TimeDisplay
 
 Rectangle {
     id: controls
     objectName: "previewControlBar"
     required property var viewport
     required property var preview
+    readonly property bool keepVisible: controlsHover.hovered || positionSlider.pressed
+        || playbackRateControl.popup.visible || volumePopup.visible || zoomPopup.visible
     anchors.left: parent.left
     anchors.right: parent.right
     anchors.bottom: parent.bottom
-    height: 44
+    height: positionSlider.height + 44
     color: Theme.surface
+
+    HoverHandler { id: controlsHover }
 
     Rectangle {
         anchors.left: parent.left
@@ -22,50 +27,46 @@ Rectangle {
         color: Theme.divider
     }
 
-    Flickable {
-        id: previewControlsFlick
-        objectName: "previewControlsScroll"
-        anchors.fill: controls
-        clip: true
-        contentWidth: Math.max(width, previewControls.implicitWidth + 24)
-        contentHeight: previewControls.implicitHeight
-        flickableDirection: Flickable.HorizontalFlick
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: contentWidth > width
-        onWidthChanged: Qt.callLater(function () {
-            contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)));
-        })
-        onContentWidthChanged: Qt.callLater(function () {
-            contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)));
-        })
-        ScrollBar.horizontal: AppScrollBar {
-            policy: previewControlsFlick.contentWidth > previewControlsFlick.width ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-        }
+    AppSlider {
+        id: positionSlider
+        objectName: "previewPositionSlider"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        height: 32
+        from: 0
+        to: Math.max(0, preview.duration - 1)
+        value: preview.position
+        enabled: controls.viewport.playbackReady
+        onPressedChanged: pressed ? controls.viewport.beginScrub() : controls.viewport.endScrub()
+        onMoved: controls.viewport.seek(Math.round(value))
+        Accessible.name: qsTr("播放位置")
+    }
+
+    Item {
+        objectName: "previewControlsRow"
+        anchors.left: controls.left
+        anchors.right: controls.right
+        anchors.top: positionSlider.bottom
+        anchors.bottom: controls.bottom
 
         RowLayout {
-            id: previewControls
-            x: Math.max(12, (previewControlsFlick.width - implicitWidth) / 2)
-            height: previewControlsFlick.height
-            spacing: 5
-            AppIconButton {
-                objectName: "previewPreviousButton"
-                iconName: "previous"
-                compact: true
-                flat: true
-                Accessible.name: qsTr("上一帧")
-                toolTipText: Accessible.name
-                enabled: preview.duration > 0
-                onClicked: preview.seek(Math.max(0, preview.position - 1))
-            }
+            anchors.fill: parent
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
+            spacing: 6
             AppIconButton {
                 objectName: "previewPlayButton"
-                iconName: preview.playing ? "pause" : "play"
+                iconName: controls.viewport.playbackActive ? "pause" : "play"
                 compact: true
-                Accessible.name: preview.playing ? qsTr("暂停") : qsTr("播放")
-                toolTipText: Accessible.name + qsTr("（空格）")
+                Accessible.name: controls.viewport.playbackActive ? qsTr("暂停") : qsTr("播放")
+                toolTipText: controls.viewport.loading ? qsTr("正在载入视频…")
+                    : Accessible.name + qsTr("（空格）")
                 primary: true
-                enabled: preview.duration > 0
-                onClicked: preview.playing || controls.viewport.playbackRequested ? controls.viewport.pause() : controls.viewport.playPreview()
+                enabled: controls.viewport.playbackReady || preview.playing || controls.viewport.playbackRequested
+                onClicked: controls.viewport.togglePlayback()
             }
             AppIconButton {
                 objectName: "previewStopButton"
@@ -74,28 +75,35 @@ Rectangle {
                 flat: true
                 Accessible.name: qsTr("停止并回到开头")
                 toolTipText: Accessible.name
-                enabled: preview.duration > 0
+                enabled: controls.viewport.playbackReady || controls.viewport.playbackActive
                 onClicked: controls.viewport.stopPreview()
             }
+            AppIconButton {
+                objectName: "previewPreviousButton"
+                iconName: "previous"
+                compact: true
+                flat: true
+                Accessible.name: qsTr("上一帧")
+                toolTipText: Accessible.name
+                enabled: controls.viewport.playbackReady
+                onClicked: controls.viewport.stepFrames(-1)
+            }
             Text {
-                text: preview.position + " / " + preview.duration
+                objectName: "previewTimeDisplay"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: TimeDisplay.format(preview.position, controls.viewport.fpsNumerator,
+                        controls.viewport.fpsDenominator) + " / "
+                    + TimeDisplay.format(controls.viewport.displayDuration, controls.viewport.fpsNumerator,
+                        controls.viewport.fpsDenominator)
                 color: Theme.textMuted
                 font.family: Theme.monoFontFamily
                 font.pixelSize: Theme.fontSizeCaption
-            }
-            AppSlider {
-                objectName: "previewPositionSlider"
-                compact: true
-                Layout.preferredWidth: 128
-                from: 0
-                to: Math.max(0, preview.duration - 1)
-                value: preview.position
-                enabled: preview.duration > 0
-                onPressedChanged: pressed ? controls.viewport.beginScrub() : controls.viewport.endScrub()
-                onMoved: controls.viewport.seek(Math.round(value))
-                Accessible.name: qsTr("播放位置")
+                elide: Text.ElideRight
             }
             AppComboBox {
+                id: playbackRateControl
+                objectName: "previewPlaybackRate"
                 Layout.preferredWidth: 70
                 textRole: "label"
                 valueRole: "value"
@@ -127,12 +135,20 @@ Rectangle {
                     {
                         label: "3×",
                         value: 3.0
+                    },
+                    {
+                        label: "4×",
+                        value: 4.0
                     }
                 ]
+                currentIndex: Math.max(0, model.findIndex(function (item) {
+                    return item.value === Math.abs(preview.playbackRate);
+                }))
                 onActivated: preview.playbackRate = Number(currentValue)
                 Accessible.name: qsTr("播放速度")
             }
             AppIconButton {
+                id: volumeButton
                 objectName: "previewMuteButton"
                 iconName: controls.viewport.previewMuted || controls.viewport.previewVolume <= 0 ? "mute" : "volume"
                 compact: true
@@ -140,21 +156,41 @@ Rectangle {
                 Accessible.name: controls.viewport.previewMuted ? qsTr("取消静音") : qsTr("静音")
                 toolTipText: Accessible.name
                 onClicked: controls.viewport.toggleMute()
-            }
-            AppSlider {
-                compact: true
-                Layout.preferredWidth: 72
-                from: 0
-                to: 1
-                stepSize: 0.01
-                value: controls.viewport.previewMuted ? 0 : controls.viewport.previewVolume
-                onMoved: {
-                    controls.viewport.previewVolume = value;
-                    controls.viewport.previewMuted = value <= 0;
-                    if (value > 0)
-                        controls.viewport.previewVolumeBeforeMute = value;
+                onHoveredChanged: {
+                    if (hovered) {
+                        volumeCloseTimer.stop();
+                        volumePopup.open();
+                    } else {
+                        volumeCloseTimer.restart();
+                    }
                 }
-                Accessible.name: qsTr("预览音量")
+            }
+            AppPopover {
+                id: volumePopup
+                objectName: "previewVolumePopup"
+                parent: volumeButton
+                x: (volumeButton.width - width) / 2
+                y: -height - 8
+                width: 152
+                contentItem: AppSlider {
+                    objectName: "previewVolumeSlider"
+                    implicitHeight: 32
+                    from: 0
+                    to: 1
+                    stepSize: 0.01
+                    value: controls.viewport.previewMuted ? 0 : controls.viewport.previewVolume
+                    onMoved: {
+                        controls.viewport.previewVolume = value;
+                        controls.viewport.previewMuted = value <= 0;
+                        if (value > 0)
+                            controls.viewport.previewVolumeBeforeMute = value;
+                    }
+                    Accessible.name: qsTr("预览音量")
+                    HoverHandler {
+                        id: volumeHover
+                        onHoveredChanged: hovered ? volumeCloseTimer.stop() : volumeCloseTimer.restart()
+                    }
+                }
             }
             Text {
                 visible: preview.droppedFrames > 0
@@ -162,43 +198,77 @@ Rectangle {
                 color: Theme.warning
                 font.pixelSize: Theme.fontSizeCaption
             }
-            AppIconButton {
-                objectName: "previewZoomOutButton"
-                iconName: "zoom-out"
-                compact: true
-                flat: true
-                Accessible.name: qsTr("缩小预览")
-                toolTipText: Accessible.name
-                onClicked: controls.viewport.viewportZoom = Math.max(0.5, controls.viewport.viewportZoom / 1.2)
-            }
             AppButton {
-                objectName: "previewZoomReset"
+                id: zoomButton
+                objectName: "previewZoomButton"
                 text: Math.round(controls.viewport.viewportZoom * 100) + "%"
                 compact: true
                 quiet: true
-                Accessible.name: qsTr("重置预览视图")
+                Accessible.name: qsTr("画面缩放")
                 ToolTip.visible: hovered
                 ToolTip.text: Accessible.name
-                onClicked: controls.viewport.resetViewport()
+                onClicked: zoomPopup.open()
             }
-            AppIconButton {
-                objectName: "previewZoomInButton"
-                iconName: "zoom-in"
-                compact: true
-                flat: true
-                Accessible.name: qsTr("放大预览")
-                toolTipText: Accessible.name
-                onClicked: controls.viewport.viewportZoom = Math.min(4, controls.viewport.viewportZoom * 1.2)
+            AppPopover {
+                id: zoomPopup
+                objectName: "previewZoomPopup"
+                parent: zoomButton
+                x: Math.min((zoomButton.width - width) / 2,
+                    controls.width - zoomButton.mapToItem(controls, 0, 0).x - width - 12)
+                y: -height - 8
+                width: 160
+                contentItem: RowLayout {
+                    spacing: 6
+                    AppIconButton {
+                        objectName: "previewZoomOutButton"
+                        iconName: "zoom-out"
+                        compact: true
+                        flat: true
+                        Accessible.name: qsTr("缩小预览")
+                        toolTipText: Accessible.name
+                        onClicked: controls.viewport.viewportZoom = Math.max(0.5, controls.viewport.viewportZoom / 1.2)
+                    }
+                    AppButton {
+                        objectName: "previewZoomReset"
+                        Layout.fillWidth: true
+                        text: "100%"
+                        compact: true
+                        quiet: true
+                        Accessible.name: qsTr("重置预览视图")
+                        ToolTip.visible: hovered
+                        ToolTip.text: Accessible.name
+                        onClicked: controls.viewport.resetViewport()
+                    }
+                    AppIconButton {
+                        objectName: "previewZoomInButton"
+                        iconName: "zoom-in"
+                        compact: true
+                        flat: true
+                        Accessible.name: qsTr("放大预览")
+                        toolTipText: Accessible.name
+                        onClicked: controls.viewport.viewportZoom = Math.min(4, controls.viewport.viewportZoom * 1.2)
+                    }
+                }
             }
             AppIconButton {
                 objectName: "previewFullscreenButton"
-                iconName: "fullscreen"
+                iconName: controls.viewport.videoFullscreen ? "fullscreen-exit" : "fullscreen"
                 compact: true
                 flat: true
-                Accessible.name: qsTr("切换全屏")
-                toolTipText: Accessible.name + " (F11)"
-                onClicked: controls.viewport.toggleFullscreen()
+                Accessible.name: controls.viewport.videoFullscreen ? qsTr("退出视频全屏") : qsTr("视频全屏")
+                toolTipText: Accessible.name + (controls.viewport.videoFullscreen ? " (Esc)" : "")
+                enabled: controls.viewport.playbackReady || controls.viewport.videoFullscreen
+                onClicked: controls.viewport.toggleVideoFullscreen()
             }
+        }
+    }
+
+    Timer {
+        id: volumeCloseTimer
+        interval: 300
+        onTriggered: {
+            if (!volumeButton.hovered && !volumeHover.hovered)
+                volumePopup.close();
         }
     }
 }

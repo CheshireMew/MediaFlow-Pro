@@ -12,6 +12,11 @@ AppScrollView {
     contentWidth: availableWidth
     property int playheadFrame: 0
     property bool playbackActive: false
+    property bool preferencesReady: false
+    Component.onCompleted: {
+        subtitleTabs.currentIndex = mediaflow.workspaceSettingsController.panelViewPreferences().subtitle_edit_mode;
+        preferencesReady = true;
+    }
     signal seekRequested(int frame)
     signal modeRequested(string mode)
     signal importRequested
@@ -114,6 +119,9 @@ AppScrollView {
 
         AppTabBar {
             id: subtitleTabs
+            objectName: "subtitleEditorTabs"
+            onCurrentIndexChanged: if (subtitleScroll.preferencesReady)
+                mediaflow.workspaceSettingsController.rememberPanelPreference("subtitle_edit_mode", currentIndex)
             Layout.fillWidth: true
             visible: documentList.count > 0
             AppTabButton {

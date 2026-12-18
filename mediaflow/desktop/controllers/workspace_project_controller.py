@@ -243,6 +243,8 @@ class WorkspaceProjectController(ControllerFacet[WorkspaceProjectScope]):
                 if first_error is None:
                     first_error = error
 
+        finish("desktop settings watcher", self._session.settings_persistence.stop_watching)
+        finish("recent project watcher", self._session.projectors.workspace.stop_watching)
         finish("timeline filmstrip cancellation", self._session.lifecycle.cancel_filmstrip)
         finish("preview graph cancellation", self._session.lifecycle.cancel_preview)
         if self._session.state.runtime_state.thread and self._session.state.runtime_state.thread.is_alive():

@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -153,23 +155,35 @@ def download_staging_ownership(destination: Path, staging: Path) -> dict[str, st
 
 
 def receipt_owns_path(ownership: dict[str, str], path: str | Path) -> bool:
-    selected = Path(path).expanduser().resolve()
+    return _receipt_owns_path(ownership, path, _resolved_storage_path)
+
+
+def _resolved_storage_path(path: str | Path) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def _receipt_owns_path(
+    ownership: dict[str, str],
+    path: str | Path,
+    resolve: Callable[[str | Path], Path],
+) -> bool:
+    selected = resolve(path)
     if selected == Path(selected.anchor) or ownership.get("project_namespace") != PROJECT_NAMESPACE:
         return False
     if ownership.get("scope") == "project-owned-external":
-        namespace = Path(ownership["namespace_root"]).resolve()
-        boundary = Path(ownership["root"]).resolve()
+        namespace = resolve(ownership["namespace_root"])
+        boundary = resolve(ownership["root"])
         if _namespace_name(namespace.name) != PROJECT_NAMESPACE:
             return False
         return (
             boundary.is_relative_to(namespace)
             and selected.is_relative_to(boundary)
-            and namespace.parent == Path(ownership["approved_root"]).resolve()
+            and namespace.parent == resolve(ownership["approved_root"])
         )
     if ownership.get("scope") == "project-root":
-        roots = [Path(ownership["project_root"]).resolve()]
+        roots = [resolve(ownership["project_root"])]
         if "delivery_root" in ownership:
-            roots.append(Path(ownership["delivery_root"]).resolve())
+            roots.append(resolve(ownership["delivery_root"]))
         return any(root != Path(root.anchor) and selected.is_relative_to(root) for root in roots)
     return False
 
@@ -211,12 +225,16 @@ def read_storage_root_registry(runtime_dir: str | Path | None = None) -> dict[st
             or not isinstance(payload.get("roots"), dict)
         ):
             raise ValueError("unsupported registry structure")
+        # Records share namespace and ownership paths. Resolve each path once
+        # within this read, rather than repeating Windows filesystem queries
+        # for every record. The next read observes path changes afresh.
+        resolve = lru_cache(maxsize=None)(_resolved_storage_path)
         for record in payload["roots"].values():
             if (
                 not isinstance(record, dict)
                 or not isinstance(record.get("ownership"), dict)
                 or not isinstance(record.get("producer"), str)
-                or not receipt_owns_path(record["ownership"], record["path"])
+                or not _receipt_owns_path(record["ownership"], record["path"], resolve)
             ):
                 raise ValueError("invalid registered root ownership")
     except (OSError, ValueError, KeyError, TypeError) as error:

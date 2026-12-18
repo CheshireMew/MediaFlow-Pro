@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,12 @@ from mediaflow.infrastructure.mlt.export_service import MltExportService
 from mediaflow.infrastructure.project_repository import ProjectRepository
 from mediaflow.infrastructure.runtime_context import RuntimeContext
 from mediaflow.infrastructure.segmented_export_service import SegmentedExportService
+from mediaflow.infrastructure.segmented_export_storage import (
+    EXPORT_WORKING_RESERVE_BYTES,
+    SegmentedExportStorage,
+)
+from mediaflow.infrastructure.storage_allocation import allocation_unit
+from mediaflow.infrastructure.storage_preflight import StorageBudgetExceeded
 from mediaflow.infrastructure.task_runtime import InfrastructureExportTaskRuntime
 
 
@@ -111,6 +118,95 @@ def _frame(path, paths, frame=10):
     return result.stdout.splitlines()[-1].split(",")[-1].strip()
 
 
+def test_long_hd_export_admission_does_not_reserve_decoded_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mediaflow.domain.enums import ClipMediaKind
+    from mediaflow.domain.timeline import Clip
+
+    paths = replace(RuntimeContext.discover().paths, runtime_dir=tmp_path / "runtime")
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHE_MAX_BYTES", str(128 * 1024**2))
+    with ProjectRepository.create(tmp_path / "Project", "Long HD") as repository:
+        editor = TimelineEditor(repository, repository.projects.get_project().main_sequence_id)
+        track = editor.add_track(TrackKind.VIDEO, "Video")
+        # The admission step needs the timeline clock, without allocating or rendering a long source.
+        state = editor.state.model_copy(update={"clips": [Clip(
+            track_id=track.id, asset_id="source", timeline_start=0, source_in=0,
+            duration=96733, media_kind=ClipMediaKind.VIDEO_ONLY,
+        )]})
+        service = SegmentedExportService(repository, paths)
+        units = [SequenceBuildUnit(id="whole", start_frame=0, end_frame=96733)]
+        frames, storage = service._prepare_build(state, _preset(), units)
+        with storage.reservation:
+            assert frames == 96733
+            storage.begin_write()
+            storage.end_write()
+
+
+def test_ordinary_long_export_renders_continuous_video_and_audio_once(tmp_path: Path) -> None:
+    paths = replace(RuntimeContext.discover().paths, runtime_dir=configured_test_root() / "rt")
+    source = tmp_path / "long-av.mp4"
+    generated = FfmpegRunner(paths.ffmpeg).run(
+        [
+            "-f", "lavfi", "-i", "color=c=red:s=160x90:r=25:d=121",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=121",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-y", str(source),
+        ],
+        timeout=30,
+    )
+    assert generated.returncode == 0, generated.stderr
+    with ProjectRepository.create(
+        tmp_path / "Project", "Continuous AV",
+        ProjectProfile(width=160, height=90, fps_numerator=25),
+    ) as repository:
+        editor, _ = _timeline(repository, paths, source)
+        events = []
+        result = InfrastructureExportTaskRuntime(repository, paths).export_sequence(
+            editor.state, _preset(audio_codec="aac"), tmp_path / "continuous.mp4",
+            overwrite=False, progress=events.append, check_cancelled=lambda: None,
+        )
+        assert result.end_frame == 3025
+        assert result.actual_video_codec == "libx264"
+        assert {stream["codec_type"] for stream in result.probe["streams"]} == {"video", "audio"}
+        stages = [code for code, _ in groupby(event.message_code for event in events)]
+        assert stages.count("export_rendering") == 1
+        assert not any(event.message_code == "sequence_build_units" for event in events)
+        assert not (paths.project_cache_dir(repository.project_dir) / "sequence-build").exists()
+        boundary = FfmpegRunner(paths.ffmpeg).run(
+            [
+                "-ss", "59", "-i", str(result.output_path), "-t", "2", "-vn",
+                "-af", "silencedetect=noise=-50dB:d=0.05", "-f", "null", "-",
+            ],
+            timeout=30,
+        )
+        assert boundary.returncode == 0, boundary.stderr
+        assert "silence_start" not in boundary.stderr
+
+
+def test_segmented_export_storage_stops_unexpected_growth_and_checks_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = replace(RuntimeContext.discover().paths, runtime_dir=tmp_path / "runtime")
+    project = tmp_path / "Project"
+    project.mkdir()
+    cache = paths.project_cache_dir(project)
+    unit = allocation_unit(tmp_path)
+    monkeypatch.setenv("MEDIAFLOW_PROJECT_CACHE_MAX_BYTES", str(EXPORT_WORKING_RESERVE_BYTES + 3 * unit))
+    storage = SegmentedExportStorage(cache, project, case_sensitive_paths=False)
+    with storage.reservation:
+        storage.begin_write()
+        (cache / "render.part").write_bytes(b"x" * (4 * unit))
+        storage.last_check = 0.0
+        with pytest.raises(StorageBudgetExceeded, match="segmented export cache"):
+            storage.check()
+        storage.end_write()
+        monkeypatch.setenv("MEDIAFLOW_DELIVERY_OPERATION_MAX_BYTES", str(EXPORT_WORKING_RESERVE_BYTES))
+        with pytest.raises(RuntimeError, match="segmented export delivery"):
+            storage.check_delivery(cache / "render.part", tmp_path / "delivery" / "final.mp4")
+        assert not (tmp_path / "delivery").exists()
+
+
 def test_render_snapshot_keeps_subtitles_and_buses_consistent_while_live_edits_commit(tmp_path: Path):
     paths = replace(RuntimeContext.discover().paths, runtime_dir=configured_test_root() / "rt")
     source = tmp_path / "source.mp4"
@@ -138,7 +234,7 @@ def test_render_snapshot_keeps_subtitles_and_buses_consistent_while_live_edits_c
             assert documents.content_revision() == revision
             result = frozen_runtime.export_sequence(
                 state,
-                _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=track.id)]),
+                _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=track.id, style=None)]),
                 tmp_path / "snapshot.mp4",
                 overwrite=False,
                 progress=lambda _: None,
@@ -148,7 +244,7 @@ def test_render_snapshot_keeps_subtitles_and_buses_consistent_while_live_edits_c
             assert "LATER MANUAL EDIT" not in result.project_graph_path.read_text(encoding="utf-8")
             cold = MltExportService(TimelineCompiler(documents, paths), paths).export(
                 state,
-                _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=track.id)]),
+                _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=track.id, style=None)]),
                 tmp_path / "cold.mp4",
             )
             assert _frame(result.output_path, paths) == _frame(cold.output_path, paths)
@@ -210,7 +306,7 @@ def test_visual_keys_follow_solo_and_inherited_style(tmp_path: Path):
         subtitle = _subtitles(repository, editor, asset)
         service = SegmentedExportService(repository, paths)
         unit = SequenceBuildUnit(id="whole", start_frame=0, end_frame=50)
-        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle.id)])
+        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle.id, style=None)])
         baseline = service._prepare_visual_unit(editor.state, preset, unit).cache_key
         editor.set_track_state(second.id, enabled=True, locked=False, muted=False, solo=True)
         assert service._prepare_visual_unit(editor.state, preset, unit).cache_key != baseline
@@ -233,7 +329,9 @@ def test_secondary_subtitle_style_invalidates_only_its_visual_unit(tmp_path: Pat
             document_id=document.id, start_frame=30, end_frame=45, text="LATE")])
         repository.subtitles.place_subtitle_document(document.id, second.id)
         service = SegmentedExportService(repository, paths)
-        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=first.id), SubtitleBurnIn(track_id=second.id)])
+        preset = _preset(
+            subtitle_burn_in=[SubtitleBurnIn(track_id=first.id), SubtitleBurnIn(track_id=second.id)]
+        )
         units = [SequenceBuildUnit(id="a", start_frame=0, end_frame=25),
                  SequenceBuildUnit(id="b", start_frame=25, end_frame=50)]
         before = [service._prepare_visual_unit(editor.state, preset, unit).cache_key for unit in units]
@@ -241,8 +339,9 @@ def test_secondary_subtitle_style_invalidates_only_its_visual_unit(tmp_path: Pat
         editor.set_subtitle_track_style(second.id, SubtitleStyle(font_size=31))
         after = [service._prepare_visual_unit(editor.state, preset, unit).cache_key for unit in units]
         assert before[0] == after[0] and before[1] != after[1]
-        assert service._audio_key(service._audio_state(editor.state), preset, duration_frames=50) == audio_before
-
+        assert (
+            service._audio_key(service._audio_state(editor.state), preset, duration_frames=50) == audio_before
+        )
 
 
 def test_segmented_export_publishes_full_sidecars_and_rolls_back_the_set(
@@ -281,18 +380,16 @@ def test_segmented_export_publishes_full_sidecars_and_rolls_back_the_set(
         assert not conflict.exists()
         assert existing_sidecar.read_text(encoding="utf-8") == "existing subtitle"
         old = {path: path.read_bytes() for path in (output, sidecar)}
-        # Use the ordinary task runtime's automatic strategy at a small test threshold.
-        monkeypatch.setattr("mediaflow.infrastructure.segmented_export_service.AUTO_SEGMENT_SECONDS", 1)
-        automatic = InfrastructureExportTaskRuntime(repository, paths).export_sequence(
+        continuous = InfrastructureExportTaskRuntime(repository, paths).export_sequence(
             editor.state,
             _preset(),
-            repository.project_dir / "exports" / "automatic.mp4",
+            repository.project_dir / "exports" / "continuous.mp4",
             overwrite=False,
             progress=lambda _value: None,
             check_cancelled=lambda: None,
         )
-        assert len(automatic.subtitle_files) == 1
-        assert automatic.subtitle_files[0].read_bytes() == sidecar.read_bytes()
+        assert len(continuous.subtitle_files) == 1
+        assert continuous.subtitle_files[0].read_bytes() == sidecar.read_bytes()
         original_replace = Path.replace
         injected = False
 
@@ -365,7 +462,7 @@ def test_warm_visual_result_changes_with_inherited_style_and_matches_cold(tmp_pa
     ) as repository:
         editor, asset = _timeline(repository, paths, source)
         subtitle = _subtitles(repository, editor, asset)
-        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle.id)])
+        preset = _preset(subtitle_burn_in=[SubtitleBurnIn(track_id=subtitle.id, style=None)])
         service = SegmentedExportService(repository, paths)
         units = [SequenceBuildUnit(id="a", start_frame=0, end_frame=50)]
         first = service.build(
@@ -479,7 +576,7 @@ def test_short_audio_master_includes_silent_tail_and_is_reused(tmp_path: Path):
 
 
 @pytest.mark.parametrize("explicit", [True, False])
-def test_task_and_history_record_the_whole_subtitle_delivery(tmp_path: Path, monkeypatch, explicit):
+def test_task_and_history_record_the_whole_subtitle_delivery(tmp_path: Path, explicit):
     paths = replace(RuntimeContext.discover().paths, runtime_dir=configured_test_root() / "rt")
     source = tmp_path / "source.mp4"
     _video(source, paths, "red")
@@ -496,7 +593,6 @@ def test_task_and_history_record_the_whole_subtitle_delivery(tmp_path: Path, mon
     try:
         editor, asset = _timeline(repository, paths, source)
         _subtitles(repository, editor, asset)
-        monkeypatch.setattr("mediaflow.infrastructure.segmented_export_service.AUTO_SEGMENT_SECONDS", 1)
         args = dict(
             sequence_id=editor.sequence_id,
             output_path=str(repository.project_dir / "exports" / "task.mp4"),
