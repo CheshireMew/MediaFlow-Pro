@@ -1,14 +1,14 @@
 {
   "schema": "mediaflow-documentation-screenshots/v1",
   "generator": "scripts/update_documentation_screenshots.py",
-  "ui_source_digest": "be561735403e30584d977c03b94f551ba12b73d0d7ef84ed4f5467582b3e2e51",
+  "ui_source_digest": "38a6ebf0374b6a93f223957fb20ab0b45c30eac8939b581ad7111366cd421ffb",
   "images": [
     {
       "path": "docs/images/mediaflow-home-zh-cn.png",
       "scenario": "empty-home-zh-cn",
       "width": 3200,
       "height": 1800,
-      "sha256": "1352012cb72ed4e4372927fd6fa78e743d0c22065382b2b3f6953b8c5aed0d18",
+      "sha256": "b646fb532d8c68eba2cdc49dc3ece8dbc6a867ef724c32424b426aec6cfab6b1",
       "local_paths_exposed": false
     },
     {
@@ -16,19 +16,19 @@
       "scenario": "sample-workspace-zh-cn",
       "width": 3840,
       "height": 2160,
-      "sha256": "37023865b8d6c82ecd89a66edae0114d6cc1f89681590b038c56a9d928cd6401",
+      "sha256": "eb4ee66981a7d82d2abf8591615cf4b442c89795d0b99c5e7286ed18dc2c54af",
       "local_paths_exposed": false,
       "visual_assertions": {
         "program_monitor": {
           "region": {
             "x": 1160,
-            "y": 302,
+            "y": 270,
             "width": 1760,
             "height": 983
           },
           "sample_step": 4,
           "sample_count": 108240,
-          "distinct_color_count": 175,
+          "distinct_color_count": 214,
           "non_dark_ratio": 1.0,
           "luminance_range": 91,
           "ready": true,

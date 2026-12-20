@@ -14,6 +14,7 @@ from PySide6.QtGui import QImage, QImageWriter, QPainter
 from mediaflow.atomic_file import atomic_write_text, unique_temporary_sibling
 from mediaflow.domain.exports import SubtitleStyle
 from mediaflow.domain.subtitles import SubtitleCue, active_subtitle_intervals
+from mediaflow.environment import configured_path
 from mediaflow.file_digest import sha256_file
 from mediaflow.infrastructure.font_assets import BUNDLED_SUBTITLE_FONTS
 from mediaflow.infrastructure.libass_api import LibassRenderer
@@ -58,8 +59,9 @@ class SubtitleBitmapSequence:
 
 def subtitle_font_identity() -> str:
     paths = list(BUNDLED_SUBTITLE_FONTS.values())
-    if os.name == "nt":
-        directory = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    windows_root = (configured_path("SystemRoot") or configured_path("WINDIR")) if os.name == "nt" else None
+    if windows_root is not None:
+        directory = windows_root / "Fonts"
         if directory.is_dir():
             paths.extend(directory.iterdir())
     records = []
