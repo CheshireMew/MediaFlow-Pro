@@ -7,6 +7,7 @@ from mediaflow.application.project_storage_ports import (
     ProjectMetadataDocuments,
     SequenceDocuments,
 )
+from mediaflow.application.subtitle_timeline_editing import SubtitleTimelineEditing
 from mediaflow.application.timeline_change_session import TimelineChangeSession
 from mediaflow.application.timeline_clock import asset_in_timeline_clock
 from mediaflow.application.timeline_diff import TimelineDiff
@@ -405,6 +406,32 @@ class TimelineClipEditing:
         for start, end in normalized:
             RippleDeletePolicy.apply(preview, start, end)
         return preview
+
+    def apply_ripple_delete_with_subtitles(
+        self,
+        intervals: Iterable[tuple[int, int]],
+        *,
+        subtitles: SubtitleTimelineEditing,
+        label: str,
+    ) -> None:
+        normalized = sorted(set(intervals), reverse=True)
+        preview = self._changes.snapshot
+        effective = []
+        for start, end in normalized:
+            effective.append((max(0, start), min(preview.duration_frames, end)))
+            RippleDeletePolicy.apply(preview, start, end)
+        before = subtitles.capture(self._changes.current)
+        history = self._changes.history
+        checkpoint = history.checkpoint()
+        try:
+            with self._changes.repository.transaction():
+                self.apply_ripple_delete_intervals(normalized, label=label)
+                subtitles.apply_cuts(before, effective, label=label)
+                history.squash_since(checkpoint, label=label)
+        except BaseException:
+            history.restore(checkpoint)
+            self._changes.reload()
+            raise
 
     def apply_ripple_delete_intervals(
         self,

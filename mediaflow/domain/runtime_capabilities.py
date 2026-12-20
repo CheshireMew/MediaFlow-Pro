@@ -157,6 +157,11 @@ CAPABILITY_CATALOG: tuple[CapabilityDefinition, ...] = (
         description="Pinned FFprobe runtime for media inspection.",
     ),
     CapabilityDefinition(
+        id="libass",
+        availability="runtime-inspected",
+        description="Render styled subtitles for preview and export.",
+    ),
+    CapabilityDefinition(
         id="mlt",
         availability="runtime-inspected",
         description="Pinned MLT runtime for timeline rendering and export.",

@@ -11,7 +11,6 @@ from mediaflow.application.timeline_clip_placement import TimelineClipPlacement
 from mediaflow.application.timeline_marker_editing import TimelineMarkerRangeEditing
 from mediaflow.application.timeline_multicam_editing import TimelineMulticamEditing
 from mediaflow.application.timeline_review_editing import TimelineReviewEditing
-from mediaflow.application.timeline_ripple import RippleDeletePolicy
 from mediaflow.application.timeline_snapping import snap_frame
 from mediaflow.application.timeline_structure_editing import TimelineStructureEditing
 from mediaflow.application.timeline_track_editing import TimelineTrackEditing
@@ -767,23 +766,9 @@ class TimelineEditor:
     def apply_ripple_delete_intervals(
         self, intervals: Iterable[tuple[int, int]], *, label: str = "按转录计划波纹剪辑"
     ) -> None:
-        normalized = sorted(set(intervals), reverse=True)
-        preview = self.state
-        effective = []
-        for start, end in normalized:
-            effective.append((max(0, start), min(preview.duration_frames, end)))
-            RippleDeletePolicy.apply(preview, start, end)
-        before = self._subtitle_timeline_editing.capture(self.state)
-        checkpoint = self.history.checkpoint()
-        try:
-            with self.repository.transaction():
-                self._clip_editing.apply_ripple_delete_intervals(normalized, label=label)
-                self._subtitle_timeline_editing.apply_cuts(before, effective, label=label)
-                self.history.squash_since(checkpoint, label=label)
-        except BaseException:
-            self.history.restore(checkpoint)
-            self.reload()
-            raise
+        self._clip_editing.apply_ripple_delete_with_subtitles(
+            intervals, subtitles=self._subtitle_timeline_editing, label=label,
+        )
 
     def apply_subtitle_cuts(self, intervals: Iterable[tuple[int, int]]) -> None:
         before = self._subtitle_timeline_editing.capture(self.state)

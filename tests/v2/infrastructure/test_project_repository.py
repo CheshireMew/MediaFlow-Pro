@@ -1839,12 +1839,25 @@ def test_version_fourteen_project_gains_persistent_subtitle_timing_overrides(
     with ProjectRepository.create(root, "MigratedV14"):
         pass
     with closing(sqlite3.connect(root / "project.mfp")) as connection, connection:
+        # Both v60 partial indexes depend on timing_overridden. Restore the
+        # unconditional source index used before timing overrides existed.
+        connection.execute("DROP INDEX idx_subtitle_placement_source")
+        connection.execute("DROP INDEX idx_subtitle_placement_display_range")
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_subtitle_placement_source "
+            "ON subtitle_placement(track_id, segment_id, COALESCE(clip_id, ''))"
+        )
         connection.execute("ALTER TABLE subtitle_placement DROP COLUMN timing_overridden")
         connection.execute("UPDATE schema_info SET version=14")
 
     with _open_writable(root) as repository:
         columns = {row["name"] for row in repository._fetchall("PRAGMA table_info(subtitle_placement)")}
         assert "timing_overridden" in columns
+        indexes = {
+            row["name"] for row in repository._fetchall("PRAGMA index_list(subtitle_placement)")
+            if row["partial"]
+        }
+        assert {"idx_subtitle_placement_source", "idx_subtitle_placement_display_range"} <= indexes
         assert repository._fetchone("SELECT version FROM schema_info")["version"] == (PROJECT_SCHEMA_VERSION)
 
 

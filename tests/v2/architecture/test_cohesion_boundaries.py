@@ -118,9 +118,14 @@ def test_presentation_catalog_generation_tracks_every_focused_source() -> None:
     for source in (ROOT / "mediaflow" / "desktop").glob("presentation_*.py"):
         if source.name == "presentation_catalogs.py":
             continue
-        assert "QCoreApplication.translate" in source.read_text(encoding="utf-8") or source.name in {
-            "presentation_workspace.py",
-        }
+        contents = source.read_text(encoding="utf-8")
+        if "QCoreApplication.translate" in contents or source.name == "presentation_workspace.py":
+            continue
+        # Pure lookup helpers have no text to translate.
+        assert not any(
+            isinstance(node, ast.Constant) and isinstance(node.value, str)
+            for node in ast.walk(ast.parse(contents))
+        ), source.name
 
 
 def test_web_capture_responsibilities_have_one_owner() -> None:

@@ -52,6 +52,11 @@ RUNTIME_TEST_NODE_PREFIXES = (
     "tests/v2/application/test_editor_api.py::test_preview_frame_render_returns_real_revision_bound_png_evidence",
     "tests/v2/application/test_editor_api.py::test_preview_snapshots_are_content_addressed_and_never_overwrite_active_graph",
     "tests/v2/application/test_editor_api.py::test_public_batch_clip_add_is_atomic_and_idempotent",
+    # Asset registration probes the real source with FFprobe, including SRT imports.
+    "tests/v2/application/test_editor_api.py::test_public_fcpxml_import_creates_a_native_recoverable_sequence",
+    "tests/v2/application/test_editor_api.py::test_public_voiceover_adr_manages_real_takes_and_recoverable_timeline_placement",
+    "tests/v2/application/test_editor_service.py::test_cli_changes_refresh_home_after_the_project_is_closed",
+    "tests/v2/application/test_editor_service.py::test_cli_import_and_subtitle_edit_update_the_open_desktop",
     "tests/v2/application/test_editor_service.py::test_async_task_receipt_recovers_after_scheduling_persistence_fault",
     "tests/v2/application/test_editor_service.py::test_task_request_releases_foreground_gate_but_keeps_real_writes_serialized",
     "tests/v2/application/test_editor_service.py::test_websocket_stream_delivers_real_task_and_committed_project_events",
